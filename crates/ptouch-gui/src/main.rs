@@ -42,6 +42,7 @@ mod selection_canvas;
 mod selection_tests;
 mod startup;
 mod state;
+mod symbols;
 mod theme;
 mod tracks;
 mod widgets;

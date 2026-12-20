@@ -113,6 +113,12 @@ impl PtouchApp {
             app.state.print_preview.open = true;
             app.state.print_preview.needs_refresh = true;
         }
+        if std::env::var_os("PTOUCH_GUI_OPEN_CALIBRATION").is_some() {
+            app.state.calibration_open = true;
+        }
+        if std::env::var_os("PTOUCH_GUI_OPEN_SYMBOLS").is_some() {
+            app.state.symbol_picker.open = true;
+        }
         app
     }
 
@@ -1038,6 +1044,7 @@ impl PtouchApp {
 
         panels::info::show(&ctx, &mut self.state.info_open);
         crate::calibration_dialog::show_calibration_dialog(&ctx, &mut self.state);
+        crate::symbols::show_symbol_picker(&ctx, &mut self.state);
         self.handle_print_preview(&ctx);
         self.handle_screenshot_capture(&ctx);
         let selection = self.state.selected_indices();

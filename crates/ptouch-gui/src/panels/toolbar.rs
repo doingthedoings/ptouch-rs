@@ -13,19 +13,6 @@ use ptouch_render::raster;
 
 use crate::state::{AppState, LabelElement, PrinterCommand};
 
-const SYMBOL_GROUPS: &[(&str, &[&str])] = &[
-    ("Hearts & Stars", &["♥", "♡", "★", "☆", "♦"]),
-    (
-        "Nature & Weather",
-        &["☀", "☁", "☂", "❄", "✿", "❀", "☘", "♣"],
-    ),
-    (
-        "Celebration",
-        &["♪", "♫", "☮", "☯", "✌", "☺", "✈", "⚓", "⚙"],
-    ),
-    ("Marks", &["•", "·", "†", "‡", "§", "¶", "©", "®", "™"]),
-];
-
 /// Toolbar actions run after properties commit pending keyboard edits.
 #[derive(Clone)]
 pub enum ToolbarAction {
@@ -42,6 +29,8 @@ pub enum ToolbarAction {
     AddFrame(ptouch_render::frame::FrameKind),
     AddTable,
     AddBarcode(ptouch_render::barcode::BarcodeSymbology),
+    OpenSymbols,
+    #[allow(dead_code)]
     AddSymbol(String),
     CutMark,
     Padding,
@@ -244,26 +233,18 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
             .response
             .on_hover_text("Insert a 1D barcode or 2D QR/DataMatrix code");
         });
-        ui.menu_button("Insert Symbol", |ui| {
-            ui.set_max_width(220.0);
-            for (group, symbols) in SYMBOL_GROUPS {
-                ui.label(*group);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-                    for symbol in *symbols {
-                        if ui
-                            .add_sized([28.0, 28.0], egui::Button::new(*symbol))
-                            .on_hover_text(*symbol)
-                            .clicked()
-                        {
-                            action = Some(ToolbarAction::AddSymbol((*symbol).into()));
-                            ui.close();
-                        }
-                    }
-                });
-                ui.add_space(2.0);
-            }
-        });
+        if ui
+            .add(egui::Button::selectable(
+                state.symbol_picker.open,
+                "Symbols & Icons…",
+            ))
+            .on_hover_text(
+                "Browse electrical wiring icons, safety warnings, prohibited signage, IT/AV icons, arrows, math, Greek, super/subscript, currency, and any Unicode character",
+            )
+            .clicked()
+        {
+            action = Some(ToolbarAction::OpenSymbols);
+        }
         if !state.is_free_layout() && ui.button("Padding").clicked() {
             action = Some(ToolbarAction::Padding);
         }
@@ -640,6 +621,9 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
         }
         ToolbarAction::AddBarcode(symbology) => {
             state.add_barcode(symbology);
+        }
+        ToolbarAction::OpenSymbols => {
+            state.symbol_picker.open = !state.symbol_picker.open;
         }
         ToolbarAction::AddSymbol(symbol) => {
             state.add_symbol(&symbol);
