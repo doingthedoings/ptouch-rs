@@ -1037,6 +1037,7 @@ impl PtouchApp {
         }
 
         panels::info::show(&ctx, &mut self.state.info_open);
+        crate::calibration_dialog::show_calibration_dialog(&ctx, &mut self.state);
         self.handle_print_preview(&ctx);
         self.handle_screenshot_capture(&ctx);
         let selection = self.state.selected_indices();

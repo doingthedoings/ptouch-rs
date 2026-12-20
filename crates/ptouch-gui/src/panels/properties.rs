@@ -242,14 +242,23 @@ struct ImageProps<'a> {
 /// either changed. Shared by the text and image property panels.
 fn show_flip_controls(ui: &mut egui::Ui, flip_h: &mut bool, flip_v: &mut bool) -> bool {
     let mut changed = false;
-    ui.label("Mirror:");
+    ui.label("Object Mirror (this object only):");
     if ui
-        .checkbox(flip_h, "Flip horizontal (left-right)")
+        .checkbox(flip_h, "Flip object horizontal")
+        .on_hover_text(
+            "Mirror ONLY this selected object left-to-right. To flip the entire label, use Whole-Label Mirror in the left sidebar.",
+        )
         .changed()
     {
         changed = true;
     }
-    if ui.checkbox(flip_v, "Flip vertical (top-bottom)").changed() {
+    if ui
+        .checkbox(flip_v, "Flip object vertical")
+        .on_hover_text(
+            "Mirror ONLY this selected object top-to-bottom. To flip the entire label, use Whole-Label Mirror in the left sidebar.",
+        )
+        .changed()
+    {
         changed = true;
     }
     changed
@@ -323,7 +332,7 @@ fn show_text_properties(ui: &mut egui::Ui, props: TextProps, state: &mut AppStat
     }
     ui.separator();
 
-    changed |= show_font_properties(ui, font_size, align, text_box.is_some(), state);
+    changed |= show_font_properties(ui, font_size, align, text_box.is_some(), true, state);
     ui.add_space(4.0);
 
     // Rotation
@@ -388,6 +397,7 @@ fn show_font_properties(
     font_size: &mut Option<f32>,
     align: &mut TextAlign,
     points: bool,
+    show_size_input: bool,
     state: &mut AppState,
 ) -> bool {
     let mut changed = false;
@@ -396,26 +406,28 @@ fn show_font_properties(
         egui::TextEdit::singleline(&mut state.font_search)
             .desired_width(f32::INFINITY)
             .hint_text("Search fonts..."),
-    );
-    let query = state.font_search.to_lowercase();
+    )
+    .on_hover_text("Filter available system fonts by name");
     let mut selected_font = None;
     egui::ComboBox::from_id_salt("font_selector")
         .selected_text(&state.font_name)
-        .width(150.0)
+        .width(ui.available_width().max(160.0))
         .height(300.0)
         .show_ui(ui, |ui| {
-            for font in &state.available_fonts {
-                if !query.is_empty() && !font.to_lowercase().contains(&query) {
-                    continue;
-                }
-                if ui
-                    .selectable_label(state.font_name == *font, font)
-                    .clicked()
-                {
-                    selected_font = Some(font.clone());
-                }
+            if let Some(Some(font)) = crate::font_preview::show_font_list(
+                ui,
+                "label_font_preview_list",
+                &state.available_fonts,
+                Some(state.font_name.as_str()),
+                &state.font_search,
+                false,
+            ) {
+                selected_font = Some(font);
+                ui.close();
             }
-        });
+        })
+        .response
+        .on_hover_text("Choose the default font family for this label (with live rendered previews)");
     if let Some(font) = selected_font {
         if state.uses_scene() {
             match state.apply_scene_font(font) {
@@ -429,11 +441,17 @@ fn show_font_properties(
         }
     }
     let mut auto = font_size.is_none();
-    if ui.checkbox(&mut auto, "Auto font size").changed() {
+    if ui
+        .checkbox(&mut auto, "Auto font size")
+        .on_hover_text(
+            "Automatically scale text to fill its box height (and adapt when rotated). Uncheck to lock an exact point size.",
+        )
+        .changed()
+    {
         *font_size = (!auto).then_some(if points { 12.0 } else { 24.0 });
         changed = true;
     }
-    if let Some(size) = font_size {
+    if show_size_input && let Some(size) = font_size {
         ui.horizontal(|ui| {
             ui.label(if points { "Size (pt):" } else { "Size (px):" });
             changed |= ui
@@ -443,6 +461,7 @@ fn show_font_properties(
                         .clamp_existing_to_range(false)
                         .range(1.0..=200.0),
                 )
+                .on_hover_text("Exact font size for this text element")
                 .changed();
         });
     }
@@ -453,7 +472,10 @@ fn show_font_properties(
             (TextAlign::Center, "Center"),
             (TextAlign::Right, "Right"),
         ] {
-            changed |= ui.selectable_value(align, value, label).changed();
+            changed |= ui
+                .selectable_value(align, value, label)
+                .on_hover_text(format!("Align text {label}"))
+                .changed();
         }
     });
     ui.horizontal(|ui| {
@@ -464,6 +486,7 @@ fn show_font_properties(
                     .clamp_existing_to_range(false)
                     .range(0..=50),
             )
+            .on_hover_text("Extra top/bottom breathing room (in thermal dots) around auto-sized text")
             .changed();
     });
     changed
@@ -652,6 +675,52 @@ fn set_object_rotation(object: &mut LabelObject, rotation: f32, resolved: &Conte
         object.content_box = Some(resolved.clone());
     }
     object.rotation = rotation;
+    true
+}
+
+/// Rotate an object and, when it is auto-width or auto-fit text, automatically
+/// resize its box proportionally so the rotated bounding height fits cleanly
+/// inside the available printable tape height.
+fn set_object_rotation_autofit(
+    object: &mut LabelObject,
+    rotation: f32,
+    resolved: &ContentBox,
+    available_h_mm: f64,
+) -> bool {
+    if !set_object_rotation(object, rotation, resolved) {
+        return false;
+    }
+    let is_auto_width = object.layout.as_ref().is_some_and(|l| {
+        l.width == ptouch_render::object_layout::WidthSizing::Content
+    });
+    let is_auto_font = matches!(
+        object.content,
+        ObjectContent::Text {
+            font_size: None,
+            ..
+        }
+    );
+    if matches!(object.content, ObjectContent::Text { .. })
+        && (is_auto_width || is_auto_font)
+        && available_h_mm > 0.5
+        && let Some(c) = &mut object.content_box
+    {
+        let (sin, cos) = f64::from(object.rotation).to_radians().sin_cos();
+        let rot_h = c.width_mm * sin.abs() + c.height_mm * cos.abs();
+        if rot_h > 0.01 && (rot_h > available_h_mm || (is_auto_font && rot_h < available_h_mm * 0.98))
+        {
+            let scale = (available_h_mm / rot_h).clamp(0.05, 8.0);
+            c.width_mm *= scale;
+            c.height_mm *= scale;
+            if let ObjectContent::Text {
+                font_size: Some(sz),
+                ..
+            } = &mut object.content
+            {
+                *sz = (*sz * scale as f32).clamp(2.0, 200.0);
+            }
+        }
+    }
     true
 }
 
@@ -927,25 +996,28 @@ fn show_content_box(
     }
     if ui
         .button("Fit inside")
-        .on_hover_text("Fit proportionally to the available area; text uses automatic font size")
+        .on_hover_text("Scale proportionally (growing or shrinking) to fit the printable area; text switches to automatic font size")
         .clicked()
     {
         let c = object.content_box.get_or_insert_with(|| resolved.clone());
         let (sin, cos) = f64::from(object.rotation).to_radians().sin_cos();
-        let w = c.width_mm * cos.abs() + c.height_mm * sin.abs();
-        let h = c.width_mm * sin.abs() + c.height_mm * cos.abs();
+        let w = (c.width_mm * cos.abs() + c.height_mm * sin.abs()).max(0.1);
+        let h = (c.width_mm * sin.abs() + c.height_mm * cos.abs()).max(0.1);
         let pad = object.layout.as_ref().map_or(0.0, |p| p.padding_mm) * 2.0;
         let available_w = if free {
-            10_000.0
+            state
+                .manual_width_mm
+                .map(|mw| (mw - pad).max(1.0))
+                .unwrap_or(10_000.0)
         } else {
-            object.frame.width_mm - pad
+            (object.frame.width_mm - pad).max(0.5)
         };
         let available_h = if free {
-            state.printable_height_mm() - pad
+            (state.printable_height_mm() - pad).max(0.5)
         } else {
-            object.frame.height_mm - pad
+            (object.frame.height_mm - pad).max(0.5)
         };
-        let ratio = (available_w / w).min(available_h / h).clamp(0.01, 1.0);
+        let ratio = (available_w / w).min(available_h / h).clamp(0.01, 50.0);
         c.width_mm *= ratio;
         c.height_mm *= ratio;
         c.offset_x_mm = 0.0;
@@ -1063,20 +1135,22 @@ fn show_object_properties(
                 state.editor_generation,
                 state.selected_element,
             ));
-            changed |= crate::rich_text_editor::show(
+            let old_base_size = *font_size;
+            let base_size_for_editor = font_size.unwrap_or(12.0);
+            changed |= crate::rich_text_editor::show_with_base_size(
                 ui,
                 content,
                 styles,
                 editor_id,
                 &state.font_name,
-                font_size.unwrap_or(12.0),
+                base_size_for_editor,
                 &state.available_fonts,
+                Some(font_size),
             );
             if content.contains("{{") {
                 ui.small("Fixed allocations keep template positions unchanged.");
             }
-            let old_base_size = *font_size;
-            changed |= show_font_properties(ui, font_size, align, true, state);
+            changed |= show_font_properties(ui, font_size, align, true, false, state);
             if let Some(old) = old_base_size
                 && font_size.is_none()
                 && !styles.is_empty()
@@ -1316,7 +1390,13 @@ fn show_object_properties(
     ) {
         ui.separator();
         let mut enabled = object.border.is_some();
-        if ui.checkbox(&mut enabled, "Printed border").changed() {
+        if ui
+            .checkbox(&mut enabled, "Object outline border")
+            .on_hover_text(
+                "Draw a rectangular border tightly around this text or image that resizes with it. For standalone or decorative frames, use Add Frame in the toolbar.",
+            )
+            .changed()
+        {
             object.border = enabled.then(Default::default);
             if enabled {
                 object.content_box.get_or_insert_with(|| resolved.clone());
@@ -1373,7 +1453,17 @@ fn show_object_properties(
         }
     });
     if rotation_changed {
-        changed |= set_object_rotation(object, rotation, &resolved);
+        let pad = object.layout.as_ref().map_or(0.0, |p| p.padding_mm) * 2.0;
+        let avail_h = if object
+            .layout
+            .as_ref()
+            .is_some_and(|p| p.placement == ptouch_render::object_layout::Placement::Free)
+        {
+            (state.printable_height_mm() - pad).max(1.0)
+        } else {
+            (object.frame.height_mm - pad).max(1.0)
+        };
+        changed |= set_object_rotation_autofit(object, rotation, &resolved, avail_h);
     }
     changed |= show_flip_controls(ui, &mut object.flip_h, &mut object.flip_v);
     changed
@@ -1684,7 +1774,7 @@ fn show_table_properties(
         cell.font_size.unwrap_or(10.0),
         &state.available_fonts,
     );
-    changed |= show_font_properties(ui, &mut cell.font_size, &mut cell.align, true, state);
+    changed |= show_font_properties(ui, &mut cell.font_size, &mut cell.align, true, true, state);
     changed |= show_vertical_alignment(ui, &mut cell.vertical_align);
     changed |= ui
         .checkbox(&mut cell.vertical, "Vertical text (top-to-bottom)")
@@ -2357,5 +2447,55 @@ mod multiple_selection_panel_tests {
         state.set_selected_indices(&[0, 1], Some(0));
         let text = frame(&ctx, &mut state, Vec::new());
         assert!(text.iter().any(|(text, _)| text == "Width"));
+    }
+
+    #[test]
+    fn rotating_auto_width_text_resizes_to_fit_printable_height() {
+        use ptouch_render::document::{LabelObject, ObjectContent};
+        use ptouch_render::object_layout::{LayoutOptions, Placement, WidthSizing};
+
+        let mut object = LabelObject {
+            frame: TextBox::default(),
+            content_box: None,
+            layout: Some(LayoutOptions {
+                placement: Placement::Free,
+                width: WidthSizing::Content,
+                padding_mm: 0.0,
+                ..LayoutOptions::default()
+            }),
+            sequence: None,
+            scene: None,
+            rotation: 0.0,
+            flip_h: false,
+            flip_v: false,
+            border: None,
+            content: ObjectContent::Text {
+                content: "LONG TEXT".into(),
+                font_size: None,
+                align: TextAlign::Left,
+                styles: Vec::new(),
+                line_spacing: ptouch_render::text::DEFAULT_LINE_SPACING,
+                vertical: false,
+                effect: ptouch_render::text::TextEffect::default(),
+            },
+        };
+        let resolved = ContentBox {
+            width_mm: 40.0,
+            height_mm: 16.0,
+            offset_x_mm: 0.0,
+            offset_y_mm: 0.0,
+        };
+        assert!(set_object_rotation_autofit(&mut object, 90.0, &resolved, 18.0));
+        let c = object.content_box.as_ref().unwrap();
+        assert!(
+            c.width_mm <= 18.01,
+            "expected rotated auto-width text to shrink to <=18mm, got {}",
+            c.width_mm
+        );
+        assert!(((c.width_mm / c.height_mm) - 2.5).abs() < 0.02);
+
+        assert!(set_object_rotation_autofit(&mut object, 0.0, &resolved, 18.0));
+        let c2 = object.content_box.as_ref().unwrap();
+        assert!((c2.height_mm - 18.0).abs() < 0.05);
     }
 }

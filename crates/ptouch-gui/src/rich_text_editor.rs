@@ -423,6 +423,23 @@ pub fn show(
     base_size: f32,
     fonts: &[String],
 ) -> bool {
+    show_with_base_size(ui, content, spans, id, default_font, base_size, fonts, None)
+}
+
+/// Like [`show`], but when `object_font_size` is provided and no text is
+/// highlighted, editing the `Size:` box updates the whole text object's font
+/// size immediately instead of only queuing a pending typing size.
+#[allow(clippy::too_many_arguments)]
+pub fn show_with_base_size(
+    ui: &mut Ui,
+    content: &mut String,
+    spans: &mut Vec<StyleSpan>,
+    id: Id,
+    default_font: &str,
+    base_size: f32,
+    fonts: &[String],
+    mut object_font_size: Option<&mut Option<f32>>,
+) -> bool {
     let base_size = if base_size.is_finite() && base_size > 0.0 {
         base_size
     } else {
@@ -743,14 +760,33 @@ pub fn show(
     let mixed_size = selected_regions.iter().any(|(_, style)| {
         style.font_size.unwrap_or(base_size) != selected_style.font_size.unwrap_or(base_size)
     });
+    let mut whole_object_size_changed = false;
     ui.horizontal(|ui| {
-        ui.label("Size:");
+        let size_label = if !selected.is_empty() {
+            "Selection size:"
+        } else if object_font_size.is_some() {
+            "Size (pt):"
+        } else {
+            "Size:"
+        };
+        ui.label(size_label);
         let mut size = if mixed_size {
             0.0
+        } else if selected.is_empty()
+            && let Some(obj_sz) = object_font_size.as_deref().and_then(|s| *s)
+        {
+            obj_sz
         } else {
             selected_style.font_size.unwrap_or(base_size)
         };
         let previous_size = size;
+        let tip = if !selected.is_empty() {
+            "Change font size only for the currently highlighted text selection."
+        } else if object_font_size.is_some() {
+            "Change font size for this entire text object (or highlight words above to resize only selected text)."
+        } else {
+            "Font size for the selected text or next typed characters."
+        };
         ui.add(
             crate::widgets::decimal_drag(&mut size)
                 .custom_formatter(|value, _| {
@@ -763,16 +799,43 @@ pub fn show(
                 .range(0.1..=512.0)
                 .speed(0.5)
                 .suffix(" pt"),
-        );
+        )
+        .on_hover_text(tip);
         // DragValue's response also changes while its draft text is edited.
         // Only the committed number may format text or return editor focus.
         if size != previous_size {
-            action = Some(Action::Format(StylePatch {
-                font_size: Some(Some(size)),
-                ..Default::default()
-            }));
+            if selected.is_empty()
+                && let Some(obj_size) = object_font_size.as_deref_mut()
+            {
+                *obj_size = Some(size);
+                whole_object_size_changed = true;
+                // Clear conflicting per-span font_size overrides so the new whole-object
+                // size visibly applies to all text right away.
+                let char_len = session.current.document.text.chars().count();
+                if char_len > 0 && !session.current.document.spans.is_empty() {
+                    let before_fmt = session.current.clone();
+                    session.current.document.format(
+                        0..char_len,
+                        &StylePatch {
+                            font_size: Some(None),
+                            ..Default::default()
+                        },
+                    );
+                    session.record(before_fmt, false, ui.input(|i| i.time));
+                    session.committed = session.current.document.clone();
+                }
+            } else {
+                action = Some(Action::Format(StylePatch {
+                    font_size: Some(Some(size)),
+                    ..Default::default()
+                }));
+            }
         }
-        if ui.button("Clear style").clicked() {
+        if ui
+            .button("Clear style")
+            .on_hover_text("Reset bold, italic, underline, strikethrough, and inline size/font overrides")
+            .clicked()
+        {
             action = Some(Action::Format(StylePatch {
                 font_name: Some(None),
                 font_size: Some(None),
@@ -803,32 +866,22 @@ pub fn show(
         .show_ui(ui, |ui| {
             ui.add(
                 TextEdit::singleline(&mut session.font_search)
+                    .desired_width(260.0)
                     .hint_text("Search selection font..."),
             );
-            if ui
-                .selectable_label(selected_style.font_name.is_none(), "Inherit label font")
-                .clicked()
-            {
+            if let Some(choice) = crate::font_preview::show_font_list(
+                ui,
+                id.with("font_list"),
+                fonts,
+                selected_style.font_name.as_deref(),
+                &session.font_search,
+                true,
+            ) {
                 ui.close();
                 action = Some(Action::Format(StylePatch {
-                    font_name: Some(None),
+                    font_name: Some(choice),
                     ..Default::default()
                 }));
-            }
-            for font in fonts.iter().filter(|name| {
-                name.to_lowercase()
-                    .contains(&session.font_search.to_lowercase())
-            }) {
-                if ui
-                    .selectable_label(selected_style.font_name.as_ref() == Some(font), font)
-                    .clicked()
-                {
-                    ui.close();
-                    action = Some(Action::Format(StylePatch {
-                        font_name: Some(Some(font.clone())),
-                        ..Default::default()
-                    }));
-                }
             }
         });
     if let Some(action) = action {
@@ -854,8 +907,8 @@ pub fn show(
         output.response.request_focus();
         ui.ctx().request_repaint();
     }
-    let changed = original != session.committed;
-    if changed {
+    let changed = original != session.committed || whole_object_size_changed;
+    if original != session.committed {
         *content = session.committed.text.clone();
         *spans = session.committed.spans.clone();
     }

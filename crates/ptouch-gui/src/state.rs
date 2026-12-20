@@ -203,6 +203,10 @@ pub struct AppState {
     /// UI-only help state, excluded from document history and serialization.
     pub info_open: bool,
     pub positions_open: bool,
+    /// Front-facing Position Calibration dialog visibility.
+    pub calibration_open: bool,
+    /// Expand full printer connection picker in sidebar even while connected.
+    pub connection_drawer_open: bool,
     /// The current output interval is excluded from layouts and undo history.
     pub output_range: crate::output_tools::OutputSelection,
     /// Layers changes overlap; layout order retains sequence placement.
@@ -357,6 +361,8 @@ impl Default for AppState {
             status_tooltip: None,
             info_open: false,
             positions_open: false,
+            calibration_open: false,
+            connection_drawer_open: false,
             output_range: Default::default(),
             layers_view: false,
             history: Default::default(),

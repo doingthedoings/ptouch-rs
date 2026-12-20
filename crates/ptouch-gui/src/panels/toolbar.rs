@@ -45,6 +45,9 @@ pub enum ToolbarAction {
     AddSymbol(String),
     CutMark,
     Padding,
+    ToggleCalibration,
+    RefreshPrinter,
+    TogglePrinterDrawer,
     OpenPrintPreview,
     Print,
     Feed,
@@ -136,29 +139,43 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         ui.separator();
         if ui
             .add_enabled(state.history.can_undo(), egui::Button::new("Undo"))
+            .on_hover_text("Undo the last edit (Ctrl+Z)")
             .clicked()
         {
             action = Some(ToolbarAction::Undo);
         }
         if ui
             .add_enabled(state.history.can_redo(), egui::Button::new("Redo"))
+            .on_hover_text("Redo the undone edit (Ctrl+Y or Ctrl+Shift+Z)")
             .clicked()
         {
             action = Some(ToolbarAction::Redo);
         }
         ui.separator();
-        for (label, command) in [
-            ("Add Text", ToolbarAction::AddText),
-            ("Add Image", ToolbarAction::AddImage),
-            ("Cut Mark", ToolbarAction::CutMark),
+        for (label, tip, command) in [
+            (
+                "Add Text",
+                "Insert a new text box onto the active label",
+                ToolbarAction::AddText,
+            ),
+            (
+                "Add Image",
+                "Insert a PNG, JPEG, or SVG image onto the active label",
+                ToolbarAction::AddImage,
+            ),
+            (
+                "Cut Mark",
+                "Add a printed vertical guide line (visual guide only; does not trigger the cutter)",
+                ToolbarAction::CutMark,
+            ),
         ] {
-            if ui.button(label).clicked() {
+            if ui.button(label).on_hover_text(tip).clicked() {
                 action = Some(command);
             }
         }
         if ui
             .add_enabled(state.is_free_layout(), egui::Button::new("Add Line"))
-            .on_hover_text("Add a printed line. Convert legacy layouts to free layout first.")
+            .on_hover_text("Add a printed line onto the active label (free layout only)")
             .clicked()
         {
             action = Some(ToolbarAction::AddLine);
@@ -176,7 +193,9 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
                         ui.close();
                     }
                 }
-            });
+            })
+            .response
+            .on_hover_text("Insert a geometric shape (rectangle, ellipse, circle, or triangle)");
             ui.menu_button("Add Frame", |ui| {
                 ui.label("Geometric");
                 for &kind in ptouch_render::frame::FrameKind::GEOMETRIC {
@@ -193,12 +212,14 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
                         ui.close();
                     }
                 }
-            });
+            })
+            .response
+            .on_hover_text(
+                "Insert a standalone decorative or geometric frame object (distinct from a tight text-box outline border)",
+            );
             if ui
                 .button("Add Table")
-                .on_hover_text(
-                    "Add a native grid table. Convert legacy layouts to free layout first.",
-                )
+                .on_hover_text("Insert a native grid table onto the active label")
                 .clicked()
             {
                 action = Some(ToolbarAction::AddTable);
@@ -219,7 +240,9 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
                         ui.close();
                     }
                 }
-            });
+            })
+            .response
+            .on_hover_text("Insert a 1D barcode or 2D QR/DataMatrix code");
         });
         ui.menu_button("Insert Symbol", |ui| {
             ui.set_max_width(220.0);
@@ -269,23 +292,102 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         {
             action = Some(ToolbarAction::OpenPrintPreview);
         }
+        let cal_label = if state.calibration_enabled {
+            format!("Calibration ({:+.1}mm)", state.calibration.offset_mm)
+        } else {
+            "Calibration".to_string()
+        };
+        if ui
+            .add(egui::Button::selectable(state.calibration_open, cal_label))
+            .on_hover_text(
+                "Open Position Calibration with a live visual schematic to align print offset with the cutter",
+            )
+            .clicked()
+        {
+            action = Some(ToolbarAction::ToggleCalibration);
+        }
         if ui
             .add_enabled(
                 ready && state.printer_target.is_usb(),
                 egui::Button::new("Feed & Cut"),
             )
+            .on_hover_text("Advance tape and trigger the cutter (USB printers only)")
             .clicked()
         {
             action = Some(ToolbarAction::Feed);
         }
         if state.operation_in_progress
             && state.printer_target.is_usb()
-            && ui.button("Cancel").clicked()
+            && ui
+                .button("Cancel")
+                .on_hover_text("Cancel the in-progress USB print job")
+                .clicked()
         {
             action = Some(ToolbarAction::Cancel);
         }
         ui.separator();
-        if ui.button("Info").clicked() {
+
+        // Compact live printer status indicator pill + quick refresh for cartridge swaps.
+        let (pill_dot, pill_text, pill_tip) = if state.printer_connected {
+            let model = state
+                .printer_model
+                .as_deref()
+                .unwrap_or("Connected")
+                .split(':')
+                .next()
+                .unwrap_or("Connected")
+                .trim();
+            let w_str = if state.tape_width_mm == 4 {
+                "3.5".to_string()
+            } else {
+                state.tape_width_mm.to_string()
+            };
+            (
+                crate::theme::SUCCESS,
+                format!("● {model} · {w_str}mm · {} DPI", state.target_dpi()),
+                "Printer connected — click to expand or collapse connection controls in the sidebar",
+            )
+        } else if state.connecting {
+            (
+                crate::theme::ACCENT,
+                "● Connecting…".to_string(),
+                "Querying printer status…",
+            )
+        } else {
+            let status = state
+                .printer_status
+                .as_deref()
+                .unwrap_or("Not connected");
+            (
+                crate::theme::WARNING,
+                format!("● {status}"),
+                "Click to open printer connection controls in the sidebar",
+            )
+        };
+        if ui
+            .add(
+                egui::Button::new(egui::RichText::new(pill_text).small().color(pill_dot))
+                    .fill(crate::theme::CARD_BG)
+                    .stroke(egui::Stroke::new(1.0, crate::theme::BORDER)),
+            )
+            .on_hover_text(pill_tip)
+            .clicked()
+        {
+            action = Some(ToolbarAction::TogglePrinterDrawer);
+        }
+        if state.printer_cmd_tx.is_some()
+            && ui
+                .add_enabled(!state.is_printer_busy(), egui::Button::new("↻"))
+                .on_hover_text("Refresh printer status & detect tape cartridge swaps")
+                .clicked()
+        {
+            action = Some(ToolbarAction::RefreshPrinter);
+        }
+        if ui
+            .button("Info")
+            .on_hover_text("About P-Touch Label Printer & keyboard shortcuts")
+            .clicked()
+        {
             action = Some(ToolbarAction::Info);
         }
     });
@@ -561,6 +663,18 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
             state.elements.push(LabelElement::Padding { pixels: 20 });
             state.selected_element = Some(state.elements.len() - 1);
             state.mark_dirty();
+        }
+        ToolbarAction::ToggleCalibration => {
+            state.calibration_open = !state.calibration_open;
+        }
+        ToolbarAction::RefreshPrinter => {
+            if !state.is_printer_busy() && state.printer_cmd_tx.is_some() {
+                state.request_printer_status();
+                info!("Toolbar printer refresh requested");
+            }
+        }
+        ToolbarAction::TogglePrinterDrawer => {
+            state.connection_drawer_open = !state.connection_drawer_open;
         }
         ToolbarAction::OpenPrintPreview => {
             state.print_preview.open = true;
