@@ -110,12 +110,35 @@ impl DocumentSession {
                 source: io::Error::new(io::ErrorKind::InvalidInput, "Select a file name"),
             });
         }
-        let Some(path) = self.save_target(kind, selected_path) else {
+        if self.save_target(kind, selected_path).is_none() {
             return Ok(None);
-        };
+        }
         let text = document
             .to_toml_string()
             .map_err(SaveError::InvalidDocument)?;
+        self.save_with_toml(kind, selected_path, document, &text)
+    }
+
+    /// Save pre-serialized TOML (e.g. multi-label studio project) atomically.
+    pub fn save_with_toml(
+        &mut self,
+        kind: SaveKind,
+        selected_path: Option<&Path>,
+        document: &LabelDocument,
+        text: &str,
+    ) -> Result<Option<PathBuf>, SaveError> {
+        if self.needs_save_path(kind)
+            && let Some(path) = selected_path
+            && (path.as_os_str().is_empty() || path.file_name().is_none() || path.is_dir())
+        {
+            return Err(SaveError::Write {
+                path: path.to_path_buf(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "Select a file name"),
+            });
+        }
+        let Some(path) = self.save_target(kind, selected_path) else {
+            return Ok(None);
+        };
         write_atomic(&path, text.as_bytes()).map_err(|source| SaveError::Write {
             path: path.clone(),
             source,

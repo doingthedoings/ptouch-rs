@@ -315,6 +315,20 @@ pub struct AppState {
     pub print_quality: PrintQuality,
     /// Unified Print Preview & Cut/Copies confirmation dialog state.
     pub print_preview: crate::print_preview::PrintPreviewState,
+    /// Stacked multi-label tracks (Audacity-style vertical label stack).
+    pub tracks: Vec<crate::tracks::LabelTrack>,
+    /// Index of the currently active label track (always `< tracks.len()`).
+    pub active_track: usize,
+    /// Monotonic counter for assigning stable track IDs.
+    pub next_track_id: u64,
+    /// Manual label width override (mm) for the active label (`None` = Auto-width).
+    pub manual_width_mm: Option<f64>,
+    /// Track index awaiting delete confirmation modal.
+    pub pending_delete_track: Option<usize>,
+    /// Whether pointer dragging snaps to `snap_increment_mm`.
+    pub snap_enabled: bool,
+    /// Grid snap increment in millimeters (default 0.1 mm).
+    pub snap_increment_mm: f64,
     /// Channel sender for commands to the printer worker thread.
     pub printer_cmd_tx: Option<mpsc::Sender<PrinterCommand>>,
 }
@@ -413,6 +427,13 @@ impl Default for AppState {
             printer_quality_modes: false,
             print_quality: PrintQuality::Standard,
             print_preview: Default::default(),
+            tracks: vec![crate::tracks::LabelTrack::new(1, "Label 1")],
+            active_track: 0,
+            next_track_id: 2,
+            manual_width_mm: None,
+            pending_delete_track: None,
+            snap_enabled: true,
+            snap_increment_mm: 0.1,
             printer_cmd_tx: None,
         }
     }
@@ -1707,6 +1728,375 @@ impl AppState {
         self.elements = document.elements;
         self.mark_dirty();
         Ok(())
+    }
+
+    pub fn ensure_tracks_nonempty(&mut self) {
+        if self.tracks.is_empty() {
+            let id = self.next_track_id.max(1);
+            self.next_track_id = id + 1;
+            self.tracks.push(crate::tracks::LabelTrack::new(id, "Label 1"));
+            self.active_track = 0;
+        } else if self.active_track >= self.tracks.len() {
+            self.active_track = self.tracks.len() - 1;
+        }
+    }
+
+    /// Copy the active editor fields into `self.tracks[self.active_track]`.
+    pub fn sync_active_track_out(&mut self) {
+        self.ensure_tracks_nonempty();
+        let t = &mut self.tracks[self.active_track];
+        t.elements = self.elements.clone();
+        t.manual_width_mm = self.manual_width_mm;
+        t.flip_h = self.overall_flip_h;
+        t.flip_v = self.overall_flip_v;
+        t.preview_bitmap = self.preview_bitmap.clone();
+        t.preview_texture = self.preview_texture.clone();
+        t.preview_bounds = self.preview_bounds.clone();
+        t.preview_content_bounds = self.preview_content_bounds.clone();
+        t.preview_diagnostics = self.preview_diagnostics.clone();
+        t.needs_rerender = self.needs_rerender;
+    }
+
+    /// Load `self.tracks[self.active_track]` into the active editor fields.
+    pub fn sync_active_track_in(&mut self) {
+        self.ensure_tracks_nonempty();
+        let t = &self.tracks[self.active_track];
+        self.elements = t.elements.clone();
+        self.manual_width_mm = t.manual_width_mm;
+        self.overall_flip_h = t.flip_h;
+        self.overall_flip_v = t.flip_v;
+        self.preview_bitmap = t.preview_bitmap.clone();
+        self.preview_texture = t.preview_texture.clone();
+        self.preview_bounds = t.preview_bounds.clone();
+        self.preview_content_bounds = t.preview_content_bounds.clone();
+        self.preview_diagnostics = t.preview_diagnostics.clone();
+        self.needs_rerender = t.needs_rerender;
+    }
+
+    /// Mark every track dirty (e.g. after tape width, DPI, or font change).
+    pub fn mark_all_tracks_dirty(&mut self) {
+        for track in &mut self.tracks {
+            track.needs_rerender = true;
+        }
+        self.needs_rerender = true;
+    }
+
+    /// Switch the active label track to `idx`.
+    pub fn activate_track(&mut self, idx: usize) {
+        self.ensure_tracks_nonempty();
+        if idx >= self.tracks.len() || idx == self.active_track {
+            return;
+        }
+        self.sync_active_track_out();
+        self.active_track = idx;
+        self.sync_active_track_in();
+        self.select_canvas_target(None);
+        self.selection.clear();
+        self.selected_element = None;
+        self.editor_generation = self.editor_generation.wrapping_add(1);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.history = Default::default();
+        self.output_range = Default::default();
+        self.print_preview.needs_refresh = true;
+    }
+
+    /// Add a new blank label directly below the last track and activate it.
+    pub fn add_track(&mut self) {
+        self.sync_active_track_out();
+        let id = self.next_track_id.max(1);
+        self.next_track_id = id + 1;
+        let name = format!("Label {}", self.tracks.len() + 1);
+        self.tracks.push(crate::tracks::LabelTrack::new(id, name));
+        let new_idx = self.tracks.len() - 1;
+        self.activate_track(new_idx);
+        self.status_message = format!("Added {}", self.tracks[new_idx].name);
+    }
+
+    /// Duplicate track `idx` right below it and activate the copy.
+    pub fn duplicate_track(&mut self, idx: usize) {
+        self.sync_active_track_out();
+        if idx >= self.tracks.len() {
+            return;
+        }
+        let id = self.next_track_id.max(1);
+        self.next_track_id = id + 1;
+        let src = &self.tracks[idx];
+        let mut copy = crate::tracks::LabelTrack::new(id, format!("{} Copy", src.name));
+        copy.elements = src.elements.clone();
+        copy.manual_width_mm = src.manual_width_mm;
+        copy.flip_h = src.flip_h;
+        copy.flip_v = src.flip_v;
+        copy.needs_rerender = true;
+        let insert_at = idx + 1;
+        self.tracks.insert(insert_at, copy);
+        if self.active_track >= insert_at {
+            self.active_track += 1;
+        }
+        self.activate_track(insert_at);
+        self.status_message = format!("Duplicated {}", self.tracks[insert_at].name);
+    }
+
+    /// Delete track `idx` (or clear it if it is the sole track).
+    pub fn delete_track(&mut self, idx: usize) {
+        self.sync_active_track_out();
+        if idx >= self.tracks.len() {
+            return;
+        }
+        if self.tracks.len() <= 1 {
+            let t = &mut self.tracks[0];
+            let name = t.name.clone();
+            t.elements.clear();
+            t.manual_width_mm = None;
+            t.flip_h = false;
+            t.flip_v = false;
+            t.preview_bitmap = None;
+            t.preview_texture = None;
+            t.preview_bounds.clear();
+            t.preview_content_bounds.clear();
+            t.preview_diagnostics.clear();
+            t.needs_rerender = true;
+            self.sync_active_track_in();
+            self.select_canvas_target(None);
+            self.selection.clear();
+            self.selected_element = None;
+            self.editor_generation = self.editor_generation.wrapping_add(1);
+            self.selection_revision = self.selection_revision.wrapping_add(1);
+            self.history = Default::default();
+            self.print_preview.needs_refresh = true;
+            self.status_message = format!("Cleared {name}");
+            return;
+        }
+        let removed_name = self.tracks[idx].name.clone();
+        self.tracks.remove(idx);
+        let new_active = if idx < self.active_track {
+            self.active_track - 1
+        } else {
+            self.active_track.min(self.tracks.len() - 1)
+        };
+        self.active_track = new_active;
+        self.sync_active_track_in();
+        self.select_canvas_target(None);
+        self.selection.clear();
+        self.selected_element = None;
+        self.editor_generation = self.editor_generation.wrapping_add(1);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.history = Default::default();
+        self.print_preview.needs_refresh = true;
+        self.status_message = format!("Deleted {removed_name}");
+    }
+
+    /// Set or clear manual label width (disabling/enabling auto-width) on track `idx`.
+    pub fn set_track_manual_width(&mut self, idx: usize, width_mm: Option<f64>) {
+        self.sync_active_track_out();
+        if idx >= self.tracks.len() {
+            return;
+        }
+        let clamped = width_mm.map(|w| {
+            w.clamp(
+                crate::tracks::MIN_MANUAL_WIDTH_MM,
+                crate::tracks::MAX_MANUAL_WIDTH_MM,
+            )
+        });
+        self.tracks[idx].manual_width_mm = clamped;
+        self.tracks[idx].needs_rerender = true;
+        if idx == self.active_track {
+            self.manual_width_mm = clamped;
+            self.needs_rerender = true;
+        }
+        self.print_preview.needs_refresh = true;
+    }
+
+    /// Move an element (and any attached scene children) from `from_track` to
+    /// `to_track` at `(new_x_mm, new_y_mm)`, activating `to_track` and selecting
+    /// the moved element.
+    pub fn move_element_to_track(
+        &mut self,
+        from_track: usize,
+        element_idx: usize,
+        to_track: usize,
+        new_x_mm: f64,
+        new_y_mm: f64,
+    ) -> Option<usize> {
+        self.sync_active_track_out();
+        if from_track >= self.tracks.len()
+            || to_track >= self.tracks.len()
+            || from_track == to_track
+            || element_idx >= self.tracks[from_track].elements.len()
+        {
+            return None;
+        }
+
+        // Collect the moved element plus any children anchored to its scene ID.
+        let host_id = self.tracks[from_track].elements[element_idx]
+            .as_object()
+            .and_then(|o| o.scene.as_ref())
+            .map(|s| s.id);
+
+        let mut remove_indices = vec![element_idx];
+        if let Some(hid) = host_id {
+            for (i, el) in self.tracks[from_track].elements.iter().enumerate() {
+                if i != element_idx
+                    && el
+                        .as_object()
+                        .and_then(|o| o.scene.as_ref())
+                        .and_then(|s| s.anchor.as_ref())
+                        .is_some_and(|a| a.target == hid)
+                {
+                    remove_indices.push(i);
+                }
+            }
+        }
+        remove_indices.sort_unstable();
+
+        // Extract in forward order, then remove in reverse order.
+        let mut moved: Vec<LabelElement> = remove_indices
+            .iter()
+            .map(|&i| self.tracks[from_track].elements[i].clone())
+            .collect();
+        for &i in remove_indices.iter().rev() {
+            self.tracks[from_track].elements.remove(i);
+        }
+
+        // Position the moved primary element at the drop coordinates in `to_track`.
+        let clamped_x = new_x_mm.max(0.0);
+        let clamped_y = new_y_mm.clamp(0.0, self.printable_height_mm().max(1.0));
+        if let Some(primary) = moved.first_mut() {
+            match primary {
+                LabelElement::Object(obj) => {
+                    obj.frame.position = PositionMode::Absolute;
+                    obj.frame.x_mm = clamped_x;
+                    obj.frame.y_mm = clamped_y;
+                    obj.sequence = None;
+                    if let Some(scene) = &mut obj.scene {
+                        scene.anchor = None;
+                    }
+                }
+                LabelElement::Text { text_box, .. } => {
+                    let frame = text_box.get_or_insert_with(TextBox::default);
+                    frame.position = PositionMode::Absolute;
+                    frame.x_mm = clamped_x;
+                    frame.y_mm = clamped_y;
+                }
+                _ => {}
+            }
+        }
+
+        // Avoid scene ID collisions in the destination track.
+        let mut next_scene_id = self.tracks[to_track]
+            .elements
+            .iter()
+            .filter_map(LabelElement::as_object)
+            .filter_map(|o| o.scene.as_ref().map(|s| s.id))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let mut remapped_host: Option<(u64, u64)> = None;
+        for (k, el) in moved.iter_mut().enumerate() {
+            if let Some(obj) = el.as_object_mut()
+                && let Some(scene) = &mut obj.scene
+            {
+                let old_id = scene.id;
+                let new_id = next_scene_id;
+                next_scene_id += 1;
+                scene.id = new_id;
+                if k == 0 {
+                    remapped_host = Some((old_id, new_id));
+                } else if let Some((old_h, new_h)) = remapped_host
+                    && let Some(anchor) = &mut scene.anchor
+                    && anchor.target == old_h
+                {
+                    anchor.target = new_h;
+                }
+            }
+        }
+
+        let new_primary_idx = self.tracks[to_track].elements.len();
+        self.tracks[to_track].elements.extend(moved);
+        self.tracks[from_track].needs_rerender = true;
+        self.tracks[to_track].needs_rerender = true;
+
+        // Activate destination track and select the dropped object.
+        self.active_track = to_track;
+        self.sync_active_track_in();
+        self.selected_element = Some(new_primary_idx);
+        self.selection.clear();
+        self.select_canvas_target(Some(CanvasTarget {
+            element: new_primary_idx,
+            edit: CanvasEditTarget::Content,
+        }));
+        self.editor_generation = self.editor_generation.wrapping_add(1);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.history = Default::default();
+        self.edit_revision = self.edit_revision.wrapping_add(1);
+        self.print_preview.needs_refresh = true;
+        self.status_message = format!("Moved object to {}", self.tracks[to_track].name);
+        Some(new_primary_idx)
+    }
+
+    /// Build a [`LabelDocument`] for track `idx` using global tape/dpi/font settings.
+    pub fn track_document(&self, idx: usize) -> LabelDocument {
+        if idx == self.active_track {
+            return self.document();
+        }
+        let t = &self.tracks[idx];
+        LabelDocument {
+            version: self.document_version,
+            tape_width_mm: self.tape_width_mm,
+            dpi: self.design_dpi,
+            font_name: self.font_name.clone(),
+            font_margin: self.font_margin,
+            flip_h: t.flip_h,
+            flip_v: t.flip_v,
+            elements: t.elements.clone(),
+        }
+    }
+
+    /// True when at least one track contains printable elements.
+    pub fn any_printable_track(&self) -> bool {
+        if !self.elements.is_empty() {
+            return true;
+        }
+        self.tracks
+            .iter()
+            .enumerate()
+            .any(|(i, t)| i != self.active_track && t.has_printable_elements())
+    }
+
+    /// Reset tracks to a single track synced from the active single document.
+    pub fn reset_tracks_from_single_doc(&mut self) {
+        let mut t = crate::tracks::LabelTrack::new(1, "Label 1");
+        t.elements = self.elements.clone();
+        t.flip_h = self.overall_flip_h;
+        t.flip_v = self.overall_flip_v;
+        t.manual_width_mm = None;
+        t.needs_rerender = true;
+        self.tracks = vec![t];
+        self.active_track = 0;
+        self.next_track_id = 2;
+        self.manual_width_mm = None;
+        self.pending_delete_track = None;
+    }
+
+    /// Populate all tracks from a loaded multi-track project.
+    pub fn load_tracks(&mut self, loaded: Vec<crate::tracks::LoadedTrack>, active: usize) {
+        self.tracks.clear();
+        let mut next_id = 1u64;
+        for lt in loaded {
+            let mut t = crate::tracks::LabelTrack::new(next_id, lt.name);
+            next_id += 1;
+            t.elements = lt.elements;
+            t.manual_width_mm = lt.manual_width_mm;
+            t.flip_h = lt.flip_h;
+            t.flip_v = lt.flip_v;
+            t.needs_rerender = true;
+            self.tracks.push(t);
+        }
+        self.next_track_id = next_id;
+        self.ensure_tracks_nonempty();
+        self.active_track = active.min(self.tracks.len() - 1);
+        self.sync_active_track_in();
+        self.pending_delete_track = None;
+        self.mark_all_tracks_dirty();
     }
 
     pub fn is_printer_busy(&self) -> bool {

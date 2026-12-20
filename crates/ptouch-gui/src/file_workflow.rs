@@ -50,8 +50,25 @@ pub fn save(state: &mut AppState, kind: SaveKind) -> bool {
 }
 
 pub fn save_to(state: &mut AppState, kind: SaveKind, selected: Option<&Path>) -> bool {
+    state.sync_active_track_out();
     let document = state.document();
-    match state.document_session.save(kind, selected, &document) {
+    let is_plain_single = state.tracks.len() == 1
+        && state.tracks[0].manual_width_mm.is_none()
+        && state.tracks[0].name == "Label 1";
+    let result = if is_plain_single {
+        state.document_session.save(kind, selected, &document)
+    } else {
+        match crate::tracks::serialize_project_toml(&document, &state.tracks, state.active_track) {
+            Ok(toml_text) => state
+                .document_session
+                .save_with_toml(kind, selected, &document, &toml_text),
+            Err(err) => {
+                state.status_message = format!("Cannot save layout: {err}");
+                return false;
+            }
+        }
+    };
+    match result {
         Ok(Some(path)) => {
             state.recent_files.remember(&path);
             set_file_status(state, "Saved", &path);
@@ -92,10 +109,10 @@ pub fn open_path(state: &mut AppState, path: &Path) -> Result<(), String> {
     {
         return import_lbx_path(state, path);
     }
-    let document = std::fs::read_to_string(path)
-        .map_err(|error| error.to_string())
-        .and_then(|text| LabelDocument::from_toml_str(&text).map_err(|error| error.to_string()))?;
-    crate::panels::toolbar::apply_layout(state, document)?;
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let loaded = crate::tracks::parse_project_toml(&text)?;
+    crate::panels::toolbar::apply_layout(state, loaded.document)?;
+    state.load_tracks(loaded.tracks, loaded.active_track);
     state
         .document_session
         .opened(path.to_path_buf(), &state.document());
@@ -146,6 +163,7 @@ pub fn import_lbx_path(state: &mut AppState, path: &Path) -> Result<(), String> 
         ));
     }
     crate::panels::toolbar::apply_layout(state, result.document)?;
+    state.reset_tracks_from_single_doc();
     state.document_session.reset(&state.document());
     state.file_baseline_pending = false;
     state.history = Default::default();
@@ -176,6 +194,7 @@ pub fn new_document(state: &mut AppState) {
         elements: Vec::new(),
     };
     state.restore_document(document);
+    state.reset_tracks_from_single_doc();
     state.file_view_generation = state.file_view_generation.wrapping_add(1);
     state.select_canvas_target(None);
     state.selection.clear();

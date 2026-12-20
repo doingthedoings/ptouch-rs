@@ -246,8 +246,9 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         }
         ui.separator();
         let ready = state.printer_ready_for_output();
-        let has_printable =
-            crate::output_tools::preview_ready(state) || state.print_preview.csv_batch.is_some();
+        let has_printable = crate::output_tools::preview_ready(state)
+            || state.any_printable_track()
+            || state.print_preview.csv_batch.is_some();
         let print_btn = if has_printable {
             egui::Button::new(
                 egui::RichText::new("Print…")

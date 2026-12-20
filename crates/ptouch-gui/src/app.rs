@@ -131,20 +131,22 @@ impl PtouchApp {
             self.state.elements = resolved.elements;
         }
 
-        if self.state.elements.is_empty() {
+        if self.state.elements.is_empty() && self.state.manual_width_mm.is_none() {
             self.state.preview_bitmap = None;
             self.state.preview_texture = None;
             self.state.preview_bounds.clear();
             self.state.preview_content_bounds.clear();
             self.state.preview_diagnostics.clear();
+            self.state.sync_active_track_out();
             return;
         }
 
-        let result = match ptouch_render::document::render_document(
+        let result = match ptouch_render::document::render_document_with_width(
             &self.state.document(),
             self.state.tape_width_px,
             self.state.target_dpi(),
             &mut self.renderer,
+            self.state.manual_width_mm,
         ) {
             Ok(result) => {
                 if self.state.status_message.starts_with("Render error:") {
@@ -195,7 +197,87 @@ impl PtouchApp {
         }
 
         self.state.preview_bitmap = result;
+        self.state.sync_active_track_out();
         info!("Preview updated");
+    }
+
+    /// Render any inactive label tracks whose preview cache is dirty.
+    pub fn update_inactive_tracks(&mut self, ctx: &egui::Context) {
+        self.state.ensure_tracks_nonempty();
+        let active = self.state.active_track;
+        let width_px = self.state.tape_width_px;
+        let dpi = self.state.target_dpi();
+        let max_side = ctx.input(|i| i.max_texture_side);
+        let count = self.state.tracks.len();
+        for idx in 0..count {
+            if idx == active || !self.state.tracks[idx].needs_rerender {
+                continue;
+            }
+            self.state.tracks[idx].needs_rerender = false;
+            let manual_w = self.state.tracks[idx].manual_width_mm;
+            if self.state.tracks[idx].elements.is_empty() && manual_w.is_none() {
+                self.state.tracks[idx].preview_bitmap = None;
+                self.state.tracks[idx].preview_texture = None;
+                self.state.tracks[idx].preview_bounds.clear();
+                self.state.tracks[idx].preview_content_bounds.clear();
+                self.state.tracks[idx].preview_diagnostics.clear();
+                continue;
+            }
+            let mut doc = self.state.track_document(idx);
+            let _ = doc
+                .decode_image_caches()
+                .and_then(|_| ptouch_render::object_layout::resolve(&mut doc, &mut self.renderer))
+                .and_then(|_| ptouch_render::scene::resolve(&mut doc));
+            self.state.tracks[idx].elements = doc.elements.clone();
+            match ptouch_render::document::render_document_with_width(
+                &doc,
+                width_px,
+                dpi,
+                &mut self.renderer,
+                manual_w,
+            ) {
+                Ok(rendered) => {
+                    self.state.tracks[idx].preview_bounds = rendered.bounds;
+                    self.state.tracks[idx].preview_content_bounds = rendered.content_bounds;
+                    self.state.tracks[idx].preview_diagnostics = rendered.diagnostics;
+                    if let Some(ref bitmap) = rendered.bitmap {
+                        let rgba = bitmap.to_rgba_image();
+                        let rgba = if rgba.width() as usize > max_side
+                            || rgba.height() as usize > max_side
+                        {
+                            let scale = max_side as f32 / rgba.width().max(rgba.height()) as f32;
+                            let new_w = (rgba.width() as f32 * scale).floor() as u32;
+                            let new_h = (rgba.height() as f32 * scale).floor() as u32;
+                            image::imageops::resize(
+                                &rgba,
+                                new_w.max(1),
+                                new_h.max(1),
+                                image::imageops::FilterType::Nearest,
+                            )
+                        } else {
+                            rgba
+                        };
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        let color_image =
+                            egui::ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
+                        let tex_name = format!("label_track_preview_{}", self.state.tracks[idx].id);
+                        self.state.tracks[idx].preview_texture = Some(ctx.load_texture(
+                            tex_name,
+                            color_image,
+                            egui::TextureOptions::NEAREST,
+                        ));
+                    } else {
+                        self.state.tracks[idx].preview_texture = None;
+                    }
+                    self.state.tracks[idx].preview_bitmap = rendered.bitmap;
+                }
+                Err(e) => {
+                    self.state.tracks[idx].preview_bitmap = None;
+                    self.state.tracks[idx].preview_texture = None;
+                    self.state.tracks[idx].preview_diagnostics = vec![e.to_string()];
+                }
+            }
+        }
     }
 
     fn drain_printer_responses(&mut self) {
@@ -389,35 +471,37 @@ impl PtouchApp {
         }
     }
 
-    /// Rebuild `editor_items` in Print Preview from the current editor labels.
+    /// Rebuild `editor_items` in Print Preview from all non-empty editor tracks.
     pub(crate) fn refresh_print_preview_items(&mut self) {
+        self.state.sync_active_track_out();
         self.state.print_preview.needs_refresh = false;
         self.state.print_preview.editor_items.clear();
 
-        let doc = self.state.document();
-        if doc.elements.is_empty() {
-            return;
-        }
-        let summary = self
-            .state
-            .document_session
-            .current_path()
-            .and_then(|p| p.file_stem())
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Current label".to_string());
-        match crate::print_preview::render_preview_item(
-            1,
-            summary,
-            &doc,
-            self.state.tape_width_px,
-            self.state.target_dpi(),
-            &mut self.renderer,
-            None,
-            Some(0),
-        ) {
-            Ok(item) => self.state.print_preview.editor_items.push(item),
-            Err(err) => {
-                self.state.status_message = err;
+        let count = self.state.tracks.len();
+        let mut display_idx = 0usize;
+        for idx in 0..count {
+            let doc = self.state.track_document(idx);
+            let manual_w = self.state.tracks[idx].manual_width_mm;
+            if doc.elements.is_empty() && manual_w.is_none() {
+                continue;
+            }
+            display_idx += 1;
+            let summary = self.state.tracks[idx].name.clone();
+            match crate::print_preview::render_preview_item_with_width(
+                display_idx,
+                summary,
+                &doc,
+                self.state.tape_width_px,
+                self.state.target_dpi(),
+                &mut self.renderer,
+                None,
+                Some(idx),
+                manual_w,
+            ) {
+                Ok(item) => self.state.print_preview.editor_items.push(item),
+                Err(err) => {
+                    self.state.status_message = err;
+                }
             }
         }
     }
@@ -428,13 +512,15 @@ impl PtouchApp {
         &mut self,
         doc: &ptouch_render::document::LabelDocument,
         apply_range: bool,
+        manual_width_mm: Option<f64>,
     ) -> Result<Vec<Vec<u8>>, String> {
         let dpi = self.state.target_dpi();
-        let rendered = ptouch_render::document::render_document(
+        let rendered = ptouch_render::document::render_document_with_width(
             doc,
             self.state.tape_width_px,
             dpi,
             &mut self.renderer,
+            manual_width_mm,
         )
         .map_err(|e| e.to_string())?;
         let bitmap = rendered
@@ -487,8 +573,9 @@ impl PtouchApp {
         let base_doc = self.state.document();
         let is_csv = self.state.print_preview.csv_batch.is_some();
 
-        // Collect (doc, apply_range) for each selected item.
-        let mut docs: Vec<(ptouch_render::document::LabelDocument, bool)> = Vec::new();
+        // Collect (doc, apply_range, manual_width_mm) for each selected item.
+        self.state.sync_active_track_out();
+        let mut docs: Vec<(ptouch_render::document::LabelDocument, bool, Option<f64>)> = Vec::new();
         if let Some(csv) = &self.state.print_preview.csv_batch {
             let indices: Vec<usize> = match single_index {
                 Some(idx) => vec![idx],
@@ -502,13 +589,30 @@ impl PtouchApp {
                 if let Some(values) = &row.values {
                     row_doc.apply_values(values);
                 }
-                docs.push((row_doc, false));
+                docs.push((row_doc, false, self.state.manual_width_mm));
             }
         } else {
-            // Editor label(s): single document in Phase 1 (multi-track in Phase 2).
-            if single_index.is_none() || single_index == Some(0) {
-                if !base_doc.elements.is_empty() {
-                    docs.push((base_doc, true));
+            // Collect all non-empty tracks (or just the single requested preview item).
+            let mut track_entries: Vec<(usize, ptouch_render::document::LabelDocument, Option<f64>)> =
+                Vec::new();
+            for idx in 0..self.state.tracks.len() {
+                let doc = self.state.track_document(idx);
+                let manual_w = self.state.tracks[idx].manual_width_mm;
+                if !doc.elements.is_empty() || manual_w.is_some() {
+                    track_entries.push((idx, doc, manual_w));
+                }
+            }
+            let single_only = track_entries.len() == 1;
+            match single_index {
+                Some(item_idx) => {
+                    if let Some((t_idx, doc, manual_w)) = track_entries.into_iter().nth(item_idx) {
+                        docs.push((doc, single_only && t_idx == self.state.active_track, manual_w));
+                    }
+                }
+                None => {
+                    for (t_idx, doc, manual_w) in track_entries {
+                        docs.push((doc, single_only && t_idx == self.state.active_track, manual_w));
+                    }
                 }
             }
         }
@@ -519,8 +623,8 @@ impl PtouchApp {
         }
 
         let mut base_rasters: Vec<Vec<Vec<u8>>> = Vec::with_capacity(docs.len());
-        for (doc, apply_range) in &docs {
-            match self.render_doc_for_print(doc, *apply_range) {
+        for (doc, apply_range, manual_w) in &docs {
+            match self.render_doc_for_print(doc, *apply_range, *manual_w) {
                 Ok(lines) => base_rasters.push(lines),
                 Err(err) => {
                     self.state.status_message = format!("Render error: {err}");
@@ -878,6 +982,7 @@ impl PtouchApp {
         if self.state.needs_rerender {
             self.update_preview(&ctx);
         }
+        self.update_inactive_tracks(&ctx);
 
         // Central canvas
         egui::CentralPanel::default().show(ui, |ui| {
@@ -890,6 +995,7 @@ impl PtouchApp {
         if self.state.needs_rerender {
             self.update_preview(&ctx);
         }
+        self.update_inactive_tracks(&ctx);
 
         crate::file_workflow::finish_open(&mut self.state);
         panels::repeat_tools::show(&ctx, &mut self.state);

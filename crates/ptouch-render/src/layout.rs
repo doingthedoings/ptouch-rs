@@ -191,6 +191,21 @@ pub fn render_document(
     target_dpi: u16,
     renderer: &mut TextRenderer,
 ) -> Result<RenderedLabel> {
+    render_document_with_width(doc, tape_width_px, target_dpi, renderer, None)
+}
+
+/// Render a document with an optional explicit manual label width in millimeters.
+///
+/// When `manual_width_mm` is `Some(mm)`, the output bitmap uses that exact
+/// width (at `target_dpi`), even when the label is empty or narrower than the
+/// manual width, disabling automatic content-driven width sizing.
+pub fn render_document_with_width(
+    doc: &LabelDocument,
+    tape_width_px: u32,
+    target_dpi: u16,
+    renderer: &mut TextRenderer,
+    manual_width_mm: Option<f64>,
+) -> Result<RenderedLabel> {
     for object in doc.elements.iter().filter_map(LabelElement::as_object) {
         object.validate_features(doc.version)?;
     }
@@ -476,13 +491,29 @@ pub fn render_document(
         segments.push((index, segment, left, top));
         bounds.push(rect);
     }
+    let manual_width_px = manual_width_mm
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| (w * ppm).round().max(1.0) as u32);
     if bounds.is_empty() {
+        if let Some(width_px) = manual_width_px {
+            check_size(width_px, tape_width_px)?;
+            let bitmap = LabelBitmap::new(width_px, tape_width_px);
+            return Ok(RenderedLabel {
+                bitmap: Some(bitmap),
+                bounds,
+                content_bounds,
+                diagnostics,
+            });
+        }
         return Ok(RenderedLabel {
             bitmap: None,
             bounds,
             content_bounds,
             diagnostics,
         });
+    }
+    if let Some(width_px) = manual_width_px {
+        total_width = width_px;
     }
     check_size(total_width, tape_width_px)?;
     let mut bitmap = LabelBitmap::new(total_width, tape_width_px);
@@ -505,10 +536,10 @@ pub fn render_document(
     }
     for rect in &mut bounds {
         if doc.flip_h {
-            rect.x = total_width - rect.x - rect.width;
+            rect.x = total_width.saturating_sub(rect.x).saturating_sub(rect.width);
         }
         if doc.flip_v {
-            rect.y = tape_width_px - rect.y - rect.height;
+            rect.y = tape_width_px.saturating_sub(rect.y).saturating_sub(rect.height);
         }
     }
     for geometry in &mut content_bounds {

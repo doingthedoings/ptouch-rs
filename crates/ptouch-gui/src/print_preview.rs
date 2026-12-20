@@ -180,8 +180,34 @@ pub fn render_preview_item(
     values: Option<BTreeMap<String, String>>,
     track_index: Option<usize>,
 ) -> Result<PreviewJobItem, String> {
-    let rendered = document::render_document(doc, width_px, dpi, renderer)
-        .map_err(|e| format!("Label {index} failed to render: {e}"))?;
+    render_preview_item_with_width(
+        index,
+        summary,
+        doc,
+        width_px,
+        dpi,
+        renderer,
+        values,
+        track_index,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_preview_item_with_width(
+    index: usize,
+    summary: String,
+    doc: &LabelDocument,
+    width_px: u32,
+    dpi: u16,
+    renderer: &mut TextRenderer,
+    values: Option<BTreeMap<String, String>>,
+    track_index: Option<usize>,
+    manual_width_mm: Option<f64>,
+) -> Result<PreviewJobItem, String> {
+    let rendered =
+        document::render_document_with_width(doc, width_px, dpi, renderer, manual_width_mm)
+            .map_err(|e| format!("Label {index} failed to render: {e}"))?;
     let bitmap = rendered
         .bitmap
         .ok_or_else(|| format!("Label {index} has no printable content"))?;

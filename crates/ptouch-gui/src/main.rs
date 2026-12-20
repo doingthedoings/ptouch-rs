@@ -41,6 +41,7 @@ mod selection_tests;
 mod startup;
 mod state;
 mod theme;
+mod tracks;
 mod widgets;
 mod window_state;
 

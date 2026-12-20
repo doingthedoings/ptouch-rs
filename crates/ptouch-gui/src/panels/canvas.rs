@@ -12,6 +12,51 @@ const RULER_HEIGHT: f32 = 30.0;
 const RULER_WIDTH: f32 = 52.0;
 const ROTATE_RADIUS: f32 = 6.0;
 const HANDLE_MARGIN: f32 = 24.0;
+const TRACK_HEADER_H: f32 = 28.0;
+const TRACK_GAP_Y: f32 = 18.0;
+const TRACK_CARD_PAD: f32 = 10.0;
+const WIDTH_HANDLE_W: f32 = 12.0;
+const WIDTH_CALLOUT_W: f32 = 114.0;
+const ADD_BTN_H: f32 = 42.0;
+
+#[derive(Clone, Copy)]
+struct WidthHandleDrag {
+    track_idx: usize,
+    start_x: f32,
+    start_mm: f64,
+}
+
+#[derive(Clone)]
+struct TrackGeometry {
+    idx: usize,
+    name: String,
+    element_count: usize,
+    is_active: bool,
+    is_manual: bool,
+    width_mm: f32,
+    card_rect: egui::Rect,
+    header_rect: egui::Rect,
+    tape_rect: egui::Rect,
+    label_rect: egui::Rect,
+    handle_rect: egui::Rect,
+    callout_rect: egui::Rect,
+    texture_id: Option<egui::TextureId>,
+}
+
+fn quantize_mm(value: f64, step: Option<f64>) -> f64 {
+    match step {
+        Some(s) if s > 0.0 && s.is_finite() => {
+            let inv = 1.0 / s;
+            if (inv - inv.round()).abs() < 1e-9 {
+                let n = inv.round();
+                (value * n).round() / n
+            } else {
+                ((value / s).round() * s * 1_000_000.0).round() / 1_000_000.0
+            }
+        }
+        _ => value,
+    }
+}
 
 #[derive(Clone)]
 struct RotationDrag {
@@ -57,8 +102,10 @@ struct ReorderDrag {
 
 /// Render and edit at the original raster scale, independent of GPU downsampling.
 pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
+    state.ensure_tracks_nonempty();
     state.select_canvas_target(state.selected_canvas_target());
     let drag_id = ui.id().with("object_drag");
+    let width_drag_id = ui.id().with("label_width_drag");
     let snap_id = ui.id().with("snap_mm");
     let press_id = ui.id().with("canvas_press");
     let menu_id = ui.id().with("canvas_menu_target");
@@ -80,6 +127,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
         }
         ui.ctx().data_mut(|data| {
             data.remove::<CanvasDrag>(drag_id);
+            data.remove::<WidthHandleDrag>(width_drag_id);
             data.remove::<CanvasPress>(press_id);
         });
         state.canvas_drag_target = None;
@@ -87,21 +135,25 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
     state.canvas_hover_target = None;
     let active_gesture = crate::selection_canvas::active(ui.ctx())
         || state.canvas_drag_target.is_some()
-        || ui
-            .ctx()
-            .data_mut(|data| data.get_temp::<CanvasPress>(press_id).is_some());
-    let mut snap = ui
-        .ctx()
-        .data_mut(|data| data.get_temp::<bool>(snap_id).unwrap_or(true));
-    ui.horizontal(|ui| {
+        || ui.ctx().data_mut(|data| {
+            data.get_temp::<CanvasPress>(press_id).is_some()
+                || data.get_temp::<WidthHandleDrag>(width_drag_id).is_some()
+        });
+    // Sync snap toggle with ctx temp storage so existing tests toggling snap_id keep working.
+    if let Some(stored) = ui.ctx().data_mut(|data| data.get_temp::<bool>(snap_id)) {
+        state.snap_enabled = stored;
+    }
+    ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(!active_gesture, egui::Button::new("Fit"))
+            .on_hover_text("Fit the active label cleanly inside the canvas viewport")
             .clicked()
         {
             state.zoom_fit = true;
         }
         if ui
             .add_enabled(!active_gesture, egui::Button::new("1:1"))
+            .on_hover_text("Reset zoom to 100% (1 screen pixel per thermal dot)")
             .clicked()
         {
             state.zoom = 1.0;
@@ -109,6 +161,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
         }
         if ui
             .add_enabled(!active_gesture, egui::Button::new("+"))
+            .on_hover_text("Zoom in (or Ctrl + Mouse Wheel)")
             .clicked()
         {
             state.zoom = (state.zoom * 1.25).min(20.0);
@@ -116,19 +169,90 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
         }
         if ui
             .add_enabled(!active_gesture, egui::Button::new("−"))
+            .on_hover_text("Zoom out (or Ctrl + Mouse Wheel)")
             .clicked()
         {
             state.zoom = (state.zoom / 1.25).max(0.001);
             state.zoom_fit = false;
         }
-        ui.label(format!("Zoom: {:.0}%", state.zoom * 100.0));
-    });
-    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!("{:.0}%", state.zoom * 100.0))
+                .color(crate::theme::TEXT_SECONDARY),
+        );
+        ui.separator();
         ui.add_enabled_ui(!active_gesture, |ui| {
-            ui.checkbox(&mut snap, "Snap 0.1 mm");
-            ui.toggle_value(&mut state.positions_open, "Positions");
+            ui.checkbox(&mut state.snap_enabled, "Snap")
+                .on_hover_text("Snap dragged objects and label widths to the grid increment");
+            let inc_label = format!("{:.2} mm", state.snap_increment_mm)
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string();
+            let inc_label = if inc_label.ends_with(" mm") {
+                inc_label
+            } else {
+                format!("{inc_label} mm")
+            };
+            egui::ComboBox::from_id_salt("canvas_snap_increment")
+                .selected_text(inc_label)
+                .width(72.0)
+                .show_ui(ui, |ui| {
+                    for preset in [0.1_f64, 0.25, 0.5, 1.0, 2.0, 5.0] {
+                        let label = if preset == 0.25 {
+                            "0.25 mm".to_string()
+                        } else if preset.fract() == 0.0 {
+                            format!("{:.0} mm", preset)
+                        } else {
+                            format!("{:.1} mm", preset)
+                        };
+                        if ui
+                            .selectable_value(&mut state.snap_increment_mm, preset, label)
+                            .clicked()
+                        {
+                            state.snap_enabled = true;
+                        }
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Custom:");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut state.snap_increment_mm)
+                                    .range(0.05..=25.0)
+                                    .speed(0.05)
+                                    .suffix(" mm"),
+                            )
+                            .changed()
+                        {
+                            state.snap_enabled = true;
+                        }
+                    });
+                })
+                .response
+                .on_hover_text("Choose the snap grid increment (in millimeters)");
+            ui.toggle_value(&mut state.positions_open, "Positions")
+                .on_hover_text("Open the exact coordinates inspector table");
         });
+        ui.separator();
+        let active_name = state
+            .tracks
+            .get(state.active_track)
+            .map(|t| t.name.as_str())
+            .unwrap_or("Label 1");
+        ui.label(
+            egui::RichText::new(format!(
+                "{} label{} · Active: {}",
+                state.tracks.len(),
+                if state.tracks.len() == 1 { "" } else { "s" },
+                active_name
+            ))
+            .small()
+            .color(crate::theme::ACCENT_HOVER),
+        );
     });
+    let snap = state.snap_enabled;
+    let snap_step = state
+        .snap_enabled
+        .then_some(state.snap_increment_mm.clamp(0.05, 50.0));
     ui.ctx().data_mut(|data| data.insert_temp(snap_id, snap));
     ui.small(format!("{} mm tape · {:.2} mm printable · edge placement schematic",
         if state.tape_width_mm == 4 { 3.5 } else { f64::from(state.tape_width_mm) },
@@ -158,52 +282,48 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
     ui.separator();
 
     let canvas_size = ui.available_size();
-    let (Some(texture), Some(bitmap)) = (&state.preview_texture, &state.preview_bitmap) else {
-        crate::selection_canvas::clear(ui.ctx());
-        ui.ctx().data_mut(|data| {
-            data.remove::<CanvasDrag>(drag_id);
-            data.remove::<CanvasPress>(press_id);
-        });
-        state.canvas_drag_target = None;
-        if previous_hover.is_some() || previous_drag.is_some() {
-            ui.ctx().request_repaint();
-        }
-        let (rect, _) = ui.allocate_exact_size(canvas_size, egui::Sense::hover());
-        ui.painter()
-            .rect_filled(rect, 0.0, egui::Color32::from_gray(200));
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "Add elements to preview",
-            egui::FontId::proportional(18.0),
-            egui::Color32::from_gray(100),
-        );
-        return;
-    };
-    let printable_size = egui::vec2(bitmap.width() as f32, bitmap.height() as f32);
+    let dpi = state.target_dpi();
+    let ppm = f32::from(dpi) / 25.4;
     let physical_mm = if state.tape_width_mm == 4 {
         3.5
     } else {
         f32::from(state.tape_width_mm)
     };
-    let physical_height =
-        (physical_mm * f32::from(state.target_dpi()) / 25.4).max(printable_size.y);
-    let original_size = egui::vec2(printable_size.x, physical_height);
+    let printable_h = state
+        .preview_bitmap
+        .as_ref()
+        .map_or(state.tape_width_px as f32, |b| b.height() as f32)
+        .max(1.0);
+    let physical_height = (physical_mm * ppm).max(printable_h);
+
+    let active_width_px = state
+        .preview_bitmap
+        .as_ref()
+        .map(|b| b.width() as f32)
+        .unwrap_or_else(|| {
+            state
+                .manual_width_mm
+                .map_or(crate::tracks::EMPTY_LABEL_DISPLAY_MM, |w| w as f32)
+                * ppm
+        })
+        .max(1.0);
+    let active_original_size = egui::vec2(active_width_px, physical_height);
+
     // Selecting an item can widen the properties panel before drag detection.
     // Keep the press geometry stable until release, including that first frame.
     if state.zoom_fit
         && !crate::selection_canvas::active(ui.ctx())
-        && !ui
-            .ctx()
-            .data_mut(|data| data.get_temp::<CanvasPress>(press_id).is_some())
+        && !ui.ctx().data_mut(|data| {
+            data.get_temp::<CanvasPress>(press_id).is_some()
+                || data.get_temp::<WidthHandleDrag>(width_drag_id).is_some()
+        })
     {
-        state.zoom = fit_zoom(original_size, canvas_size);
+        state.zoom = fit_zoom(active_original_size, canvas_size);
     }
-    let texture_id = texture.id();
-    let dpi = state.target_dpi();
+
     let (canvas_rect, _) = ui.allocate_exact_size(canvas_size, egui::Sense::hover());
     ui.painter()
-        .rect_filled(canvas_rect, 0.0, egui::Color32::from_gray(200));
+        .rect_filled(canvas_rect, 0.0, crate::theme::CANVAS_BG);
     let viewport_rect = egui::Rect::from_min_max(
         canvas_rect.min + egui::vec2(RULER_WIDTH, RULER_HEIGHT),
         canvas_rect.max,
@@ -230,6 +350,27 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
             || ui.input(|input| input.pointer.any_down() || input.pointer.primary_pressed()),
         inside,
     );
+    // Compute per-track pixel sizes before laying out the vertical Audacity stack.
+    let track_count = state.tracks.len();
+    let track_display_sizes: Vec<(f32, f32)> = (0..track_count)
+        .map(|idx| {
+            let w_px = if idx == state.active_track {
+                active_width_px
+            } else {
+                state.tracks[idx]
+                    .preview_bitmap
+                    .as_ref()
+                    .map(|b| b.width() as f32)
+                    .unwrap_or_else(|| state.tracks[idx].display_width_mm(dpi) * ppm)
+                    .max(1.0)
+            };
+            (w_px * state.zoom, physical_height * state.zoom)
+        })
+        .collect();
+    let display_h = physical_height * state.zoom;
+    let track_stride_y = TRACK_HEADER_H + 6.0 + display_h + TRACK_CARD_PAD + 4.0 + TRACK_GAP_Y;
+    let active_y_offset = PADDING + state.active_track as f32 * track_stride_y + TRACK_HEADER_H + 6.0;
+
     if accept_zoom
         && zoom_delta.is_finite()
         && zoom_delta > 0.0
@@ -240,7 +381,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
         let new_zoom = (old_zoom * zoom_delta).clamp(0.001, 20.0);
         requested_offset = Some(crate::canvas_zoom::anchored_offset(
             previous_offset,
-            pointer - viewport_rect.min - egui::vec2(PADDING, PADDING),
+            pointer - viewport_rect.min - egui::vec2(PADDING, active_y_offset),
             old_zoom,
             new_zoom,
         ));
@@ -248,6 +389,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
         state.zoom_fit = false;
         ui.ctx().request_repaint();
     }
+
     if !active_gesture
         && let Some(index) = crate::editor_navigation::take_canvas_reveal(ui.ctx())
         && let Some(bound) = state
@@ -255,11 +397,11 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
             .iter()
             .find(|bound| bound.element_index == index)
     {
-        let margin = (physical_height - printable_size.y) * state.zoom / 2.0;
+        let margin = (physical_height - printable_h) * state.zoom / 2.0;
         let selected = egui::Rect::from_min_size(
             egui::pos2(
                 PADDING + bound.x as f32 * state.zoom,
-                PADDING + margin + bound.y as f32 * state.zoom,
+                active_y_offset + margin + bound.y as f32 * state.zoom,
             ),
             egui::vec2(bound.width as f32, bound.height as f32) * state.zoom,
         );
@@ -268,13 +410,32 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                 crate::canvas_zoom::reveal_offset(previous_offset, viewport_rect.size(), selected);
         }
     }
-    let display_size = original_size * state.zoom;
+
+    let max_display_w = track_display_sizes
+        .iter()
+        .map(|(w, _)| *w)
+        .fold(280.0_f32, f32::max);
     let viewport_size = canvas_size - egui::vec2(RULER_WIDTH, RULER_HEIGHT);
-    let content_size = egui::vec2(
-        (display_size.x + PADDING * 2.0 + HANDLE_MARGIN).max(viewport_size.x - 12.0),
-        (display_size.y + PADDING * 2.0).max(viewport_size.y - 12.0),
-    );
+    let content_w = (max_display_w
+        + PADDING * 2.0
+        + HANDLE_MARGIN
+        + WIDTH_HANDLE_W
+        + WIDTH_CALLOUT_W)
+        .max(viewport_size.x - 12.0);
+    let total_stack_h = PADDING
+        + track_count as f32 * track_stride_y
+        + ADD_BTN_H
+        + PADDING * 2.0;
+    let content_size = egui::vec2(content_w, total_stack_h.max(viewport_size.y - 12.0));
+
     let mut ruler_label = None;
+    let mut pending_activate: Option<usize> = None;
+    let mut pending_duplicate: Option<usize> = None;
+    let mut pending_auto_width: Option<usize> = None;
+    let mut pending_delete_prompt: Option<usize> = None;
+    let mut pending_add_track = false;
+    let mut pending_cross_track_drop: Option<(usize, usize, usize, f64, f64)> = None;
+
     let scroll = crate::canvas_zoom::scroll_area(requested_offset)
         .id_salt(("label_canvas", state.file_view_generation))
         .auto_shrink([false, false])
@@ -285,33 +446,530 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
         .show(&mut canvas_ui, |ui| {
             let (rect, response) =
                 ui.allocate_exact_size(content_size, egui::Sense::click_and_drag());
-            let painter = ui.painter();
-            painter.rect_filled(rect, 0.0, egui::Color32::from_gray(200));
-            // A stable left/top origin prevents auto-length changes from moving
-            // the canvas under the pointer during a drag.
-            let tape_rect =
-                egui::Rect::from_min_size(rect.min + egui::vec2(PADDING, PADDING), display_size);
-            let margin = (physical_height - printable_size.y) * state.zoom / 2.0;
-            let label_rect = egui::Rect::from_min_size(
-                tape_rect.min + egui::vec2(0.0, margin),
-                printable_size * state.zoom,
+            let painter = ui.painter().clone();
+            let painter = &painter;
+            painter.rect_filled(rect, 0.0, crate::theme::CANVAS_BG);
+
+            // Build geometry for every track in the Audacity-style vertical stack.
+            let margin = (physical_height - printable_h) * state.zoom / 2.0;
+            let mut track_geoms: Vec<TrackGeometry> = Vec::with_capacity(track_count);
+            let mut y_cursor = rect.min.y + PADDING;
+            for idx in 0..track_count {
+                let (w_disp, h_disp) = track_display_sizes[idx];
+                let is_active = idx == state.active_track;
+                let (name, element_count, is_manual, width_mm, texture_id) = if is_active {
+                    let w_mm = state
+                        .manual_width_mm
+                        .map(|w| w as f32)
+                        .or_else(|| state.preview_bitmap.as_ref().map(|b| b.width() as f32 / ppm))
+                        .unwrap_or(crate::tracks::EMPTY_LABEL_DISPLAY_MM);
+                    (
+                        state.tracks[idx].name.clone(),
+                        state.elements.len(),
+                        state.manual_width_mm.is_some(),
+                        w_mm,
+                        state.preview_texture.as_ref().map(|t| t.id()),
+                    )
+                } else {
+                    let t = &state.tracks[idx];
+                    (
+                        t.name.clone(),
+                        t.elements.len(),
+                        t.manual_width_mm.is_some(),
+                        t.display_width_mm(dpi),
+                        t.preview_texture.as_ref().map(|tex| tex.id()),
+                    )
+                };
+
+                let tape_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.min.x + PADDING, y_cursor + TRACK_HEADER_H + 6.0),
+                    egui::vec2(w_disp, h_disp),
+                );
+                let label_rect = egui::Rect::from_min_size(
+                    tape_rect.min + egui::vec2(0.0, margin),
+                    egui::vec2(w_disp, printable_h * state.zoom),
+                );
+                let handle_rect = egui::Rect::from_min_size(
+                    egui::pos2(label_rect.right() + 5.0, tape_rect.top()),
+                    egui::vec2(WIDTH_HANDLE_W, tape_rect.height()),
+                );
+                let callout_rect = egui::Rect::from_min_size(
+                    egui::pos2(handle_rect.right() + 6.0, tape_rect.top()),
+                    egui::vec2(WIDTH_CALLOUT_W, tape_rect.height()),
+                );
+                let header_w = (callout_rect.right() - (rect.min.x + PADDING)).max(360.0);
+                let header_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.min.x + PADDING, y_cursor),
+                    egui::vec2(header_w, TRACK_HEADER_H),
+                );
+                let card_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.min.x + PADDING - TRACK_CARD_PAD, y_cursor - 4.0),
+                    egui::pos2(
+                        header_rect.right().max(callout_rect.right()) + TRACK_CARD_PAD,
+                        tape_rect.bottom() + TRACK_CARD_PAD,
+                    ),
+                );
+                track_geoms.push(TrackGeometry {
+                    idx,
+                    name,
+                    element_count,
+                    is_active,
+                    is_manual,
+                    width_mm,
+                    card_rect,
+                    header_rect,
+                    tape_rect,
+                    label_rect,
+                    handle_rect,
+                    callout_rect,
+                    texture_id,
+                });
+                y_cursor = card_rect.bottom() + TRACK_GAP_Y;
+            }
+
+            // Detect cross-track hover if an object move drag is currently active.
+            let live_drag = ui
+                .ctx()
+                .data_mut(|data| data.get_temp::<CanvasDrag>(drag_id));
+            let is_cross_track_eligible = live_drag.as_ref().is_some_and(|d| {
+                d.pointer_moved
+                    && !d.resize
+                    && d.rotation.is_none()
+                    && !d.gap
+                    && d.reorder.is_none()
+            });
+            let hover_pointer = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+            let cross_drop_target: Option<usize> = if is_cross_track_eligible {
+                hover_pointer.and_then(|pos| {
+                    track_geoms
+                        .iter()
+                        .find(|tg| !tg.is_active && tg.card_rect.contains(pos))
+                        .map(|tg| tg.idx)
+                })
+            } else {
+                None
+            };
+
+            // Paint every track card, tape strip, right-edge width handle, and measurement callout.
+            let active_width_drag = ui
+                .ctx()
+                .data_mut(|data| data.get_temp::<WidthHandleDrag>(width_drag_id));
+            for tg in &track_geoms {
+                let is_drop_target = cross_drop_target == Some(tg.idx);
+                let (card_fill, card_stroke) = if is_drop_target {
+                    (
+                        egui::Color32::from_rgb(0x23, 0x33, 0x2b),
+                        egui::Stroke::new(2.0, crate::theme::SUCCESS),
+                    )
+                } else if tg.is_active {
+                    (
+                        crate::theme::CARD_BG,
+                        egui::Stroke::new(2.0, crate::theme::ACCENT),
+                    )
+                } else {
+                    (
+                        crate::theme::PANEL_BG,
+                        egui::Stroke::new(1.0, crate::theme::BORDER),
+                    )
+                };
+                painter.rect(
+                    tg.card_rect,
+                    egui::CornerRadius::same(7),
+                    card_fill,
+                    card_stroke,
+                    egui::StrokeKind::Inside,
+                );
+
+                // Tape background + printable white label surface.
+                painter.rect_filled(tg.tape_rect, 0.0, crate::theme::TAPE_MARGIN_BG);
+                let paper_fill = if tg.is_active {
+                    egui::Color32::WHITE
+                } else {
+                    egui::Color32::from_rgb(245, 246, 249)
+                };
+                painter.rect_filled(tg.label_rect, 0.0, paper_fill);
+                if let Some(tex_id) = tg.texture_id {
+                    painter.image(
+                        tex_id,
+                        tg.label_rect,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                } else {
+                    let hint = if tg.is_active {
+                        "Empty label — add text/shapes or drag the right edge"
+                    } else {
+                        "Empty label — click to activate or drop objects here"
+                    };
+                    painter.text(
+                        tg.label_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        hint,
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::from_gray(130),
+                    );
+                }
+                if tg.is_active {
+                    crate::output_tools::paint_range(painter, tg.label_rect, state);
+                }
+                painter.rect_stroke(
+                    tg.label_rect,
+                    0.0,
+                    egui::Stroke::new(
+                        1.0,
+                        if tg.is_active {
+                            egui::Color32::from_gray(128)
+                        } else {
+                            crate::theme::BORDER_STRONG
+                        },
+                    ),
+                    egui::StrokeKind::Outside,
+                );
+
+                // Right-edge manual width grab handle.
+                let handle_dragging =
+                    active_width_drag.is_some_and(|wd| wd.track_idx == tg.idx);
+                let handle_hovered = hover_pointer.is_some_and(|p| tg.handle_rect.contains(p));
+                let handle_fill = if handle_dragging || handle_hovered {
+                    crate::theme::ACCENT
+                } else if tg.is_manual {
+                    crate::theme::ACCENT_SUBTLE
+                } else {
+                    crate::theme::SURFACE_HOVER
+                };
+                painter.rect(
+                    tg.handle_rect,
+                    egui::CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: 4,
+                        se: 4,
+                    },
+                    handle_fill,
+                    egui::Stroke::new(
+                        1.0,
+                        if handle_dragging || handle_hovered {
+                            crate::theme::ACCENT_HOVER
+                        } else {
+                            crate::theme::BORDER_STRONG
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                // Three vertical grip dots centered on the grab handle.
+                let hc = tg.handle_rect.center();
+                let dot_col = if handle_dragging || handle_hovered {
+                    egui::Color32::WHITE
+                } else {
+                    crate::theme::TEXT_SECONDARY
+                };
+                for dy in [-6.0_f32, 0.0, 6.0] {
+                    painter.circle_filled(egui::pos2(hc.x, hc.y + dy), 1.4, dot_col);
+                }
+                if handle_hovered || handle_dragging {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+
+                // Label width measurement indicator off the right edge.
+                let dim_y = tg.label_rect.center().y;
+                let pill_rect = egui::Rect::from_center_size(
+                    egui::pos2(tg.callout_rect.left() + 50.0, dim_y),
+                    egui::vec2(96.0, 34.0),
+                );
+                painter.rect(
+                    pill_rect,
+                    egui::CornerRadius::same(5),
+                    crate::theme::SURFACE,
+                    egui::Stroke::new(
+                        1.0,
+                        if tg.is_manual {
+                            crate::theme::ACCENT
+                        } else {
+                            crate::theme::BORDER
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    egui::pos2(pill_rect.center().x, pill_rect.top() + 10.5),
+                    egui::Align2::CENTER_CENTER,
+                    format!("↔ {:.1} mm", tg.width_mm),
+                    egui::FontId::monospace(11.5),
+                    crate::theme::TEXT_PRIMARY,
+                );
+                painter.text(
+                    egui::pos2(pill_rect.center().x, pill_rect.bottom() - 9.0),
+                    egui::Align2::CENTER_CENTER,
+                    if tg.is_manual {
+                        "Manual width"
+                    } else {
+                        "Auto width"
+                    },
+                    egui::FontId::proportional(9.5),
+                    if tg.is_manual {
+                        crate::theme::ACCENT_HOVER
+                    } else {
+                        crate::theme::TEXT_MUTED
+                    },
+                );
+
+                // Drop target overlay banner when dragging an object from another label.
+                if is_drop_target {
+                    let banner = egui::Rect::from_center_size(
+                        tg.label_rect.center(),
+                        egui::vec2(210.0, 26.0),
+                    );
+                    painter.rect(
+                        banner,
+                        egui::CornerRadius::same(13),
+                        crate::theme::SUCCESS,
+                        egui::Stroke::NONE,
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        banner.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("Drop to move into {}", tg.name),
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::from_rgb(0x10, 0x1a, 0x14),
+                    );
+                }
+
+                // Interactive Track Header Bar (Audacity-style track controls).
+                let mut hdr_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id(ui.id().with(("track_hdr", tg.idx)))
+                        .max_rect(tg.header_rect),
+                );
+                hdr_ui.horizontal(|ui| {
+                    let dot_color = if tg.is_active {
+                        crate::theme::ACCENT
+                    } else {
+                        crate::theme::TEXT_MUTED
+                    };
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
+                    let name_text = if tg.is_active {
+                        egui::RichText::new(&tg.name).strong().color(crate::theme::TEXT_PRIMARY)
+                    } else {
+                        egui::RichText::new(&tg.name).color(crate::theme::TEXT_SECONDARY)
+                    };
+                    if ui
+                        .add(egui::Button::new(name_text).frame(false))
+                        .on_hover_text("Click to make this label active for editing")
+                        .clicked()
+                    {
+                        pending_activate = Some(tg.idx);
+                    }
+                    if tg.is_active {
+                        egui::Frame::NONE
+                            .fill(crate::theme::ACCENT_SUBTLE)
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("ACTIVE")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(crate::theme::ACCENT_HOVER),
+                                );
+                            });
+                    }
+                    ui.label(
+                        egui::RichText::new(if tg.element_count == 0 {
+                            "Empty".to_string()
+                        } else if tg.element_count == 1 {
+                            "1 object".to_string()
+                        } else {
+                            format!("{} objects", tg.element_count)
+                        })
+                        .small()
+                        .color(crate::theme::TEXT_MUTED),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let del_tip = if track_count > 1 {
+                            "Delete this label (asks for confirmation)"
+                        } else {
+                            "Clear all objects from this label (asks for confirmation)"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("✕").small().color(crate::theme::DANGER),
+                                )
+                                .min_size(egui::vec2(22.0, 20.0)),
+                            )
+                            .on_hover_text(del_tip)
+                            .clicked()
+                        {
+                            pending_delete_prompt = Some(tg.idx);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("Duplicate").small())
+                                    .min_size(egui::vec2(0.0, 20.0)),
+                            )
+                            .on_hover_text("Duplicate this label directly below")
+                            .clicked()
+                        {
+                            pending_duplicate = Some(tg.idx);
+                        }
+                        if tg.is_manual
+                            && ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new("Reset Auto").small())
+                                        .min_size(egui::vec2(0.0, 20.0)),
+                                )
+                                .on_hover_text(
+                                    "Switch this label back to automatic width based on its contents",
+                                )
+                                .clicked()
+                        {
+                            pending_auto_width = Some(tg.idx);
+                        }
+                    });
+                });
+            }
+
+            // Big `[ + Add Label ]` button always directly below the last label!
+            let add_w = (max_display_w + WIDTH_HANDLE_W + WIDTH_CALLOUT_W + 6.0)
+                .clamp(320.0, (viewport_size.x - PADDING * 2.0).max(320.0));
+            let add_btn_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.min.x + PADDING - TRACK_CARD_PAD, y_cursor),
+                egui::vec2(add_w + TRACK_CARD_PAD * 2.0, ADD_BTN_H),
             );
+            let mut add_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id(ui.id().with("add_label_track_btn"))
+                    .max_rect(add_btn_rect),
+            );
+            let add_btn = egui::Button::new(
+                egui::RichText::new("+  Add Label")
+                    .size(14.0)
+                    .strong()
+                    .color(crate::theme::ACCENT_HOVER),
+            )
+            .fill(crate::theme::SURFACE)
+            .stroke(egui::Stroke::new(1.5, crate::theme::ACCENT_SUBTLE))
+            .corner_radius(egui::CornerRadius::same(7))
+            .min_size(add_btn_rect.size());
+            if add_ui
+                .add(add_btn)
+                .on_hover_text(
+                    "Add a new label directly below to design and print multiple labels together",
+                )
+                .clicked()
+            {
+                pending_add_track = true;
+            }
+
+            // Active track geometry drives rulers and full interactive object editing.
+            let active_tg = &track_geoms[state.active_track];
+            let tape_rect = active_tg.tape_rect;
+            let label_rect = active_tg.label_rect;
             ruler_label = Some((tape_rect, label_rect));
-            painter.rect_filled(tape_rect, 0.0, egui::Color32::from_gray(110));
-            painter.rect_filled(label_rect, 0.0, egui::Color32::WHITE);
-            painter.image(
-                texture_id,
-                label_rect,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
-            crate::output_tools::paint_range(painter, label_rect, state);
-            painter.rect_stroke(
-                label_rect,
-                0.0,
-                egui::Stroke::new(1.0, egui::Color32::from_gray(128)),
-                egui::StrokeKind::Outside,
-            );
+
+            // Raw primary press detection (for width handles, track activation, and object editing).
+            let raw_press = ui.input(|i| {
+                if i.key_pressed(egui::Key::Escape) {
+                    return None;
+                }
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    } => Some(*pos),
+                    _ => None,
+                })
+            });
+            let valid_press_all = raw_press.filter(|start| {
+                response.rect.contains(*start)
+                    && painter.clip_rect().contains(*start)
+                    && ui.ctx().layer_id_at(*start) == Some(ui.layer_id())
+            });
+
+            // 1) Check if the user grabbed any track's right-edge width handle!
+            let mut consumed_by_width_handle = false;
+            if let Some(start) = valid_press_all
+                && let Some(tg) = track_geoms.iter().find(|tg| tg.handle_rect.contains(start))
+            {
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(
+                        width_drag_id,
+                        WidthHandleDrag {
+                            track_idx: tg.idx,
+                            start_x: start.x,
+                            start_mm: f64::from(tg.width_mm),
+                        },
+                    );
+                });
+                state.zoom_fit = false;
+                if !tg.is_active {
+                    pending_activate = Some(tg.idx);
+                }
+                consumed_by_width_handle = true;
+            }
+            if let Some(wd) = ui
+                .ctx()
+                .data_mut(|data| data.get_temp::<WidthHandleDrag>(width_drag_id))
+            {
+                consumed_by_width_handle = true;
+                if ui.input(|i| i.pointer.primary_down()) {
+                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
+                    {
+                        let pixels_per_mm = f64::from(ppm) * f64::from(state.zoom);
+                        let delta_mm = f64::from(pos.x - wd.start_x) / pixels_per_mm.max(0.001);
+                        let raw_mm = (wd.start_mm + delta_mm).clamp(
+                            crate::tracks::MIN_MANUAL_WIDTH_MM,
+                            crate::tracks::MAX_MANUAL_WIDTH_MM,
+                        );
+                        let snapped_mm = quantize_mm(raw_mm, snap_step).clamp(
+                            crate::tracks::MIN_MANUAL_WIDTH_MM,
+                            crate::tracks::MAX_MANUAL_WIDTH_MM,
+                        );
+                        state.set_track_manual_width(wd.track_idx, Some(snapped_mm));
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                } else {
+                    ui.ctx().data_mut(|data| {
+                        data.remove::<WidthHandleDrag>(width_drag_id);
+                    });
+                }
+            }
+
+            // 2) Clicking anywhere in an inactive track's card immediately activates it!
+            let mut consumed_by_track_switch = false;
+            if !consumed_by_width_handle
+                && let Some(start) = valid_press_all
+                && let Some(tg) = track_geoms.iter().find(|tg| {
+                    !tg.is_active
+                        && tg.card_rect.contains(start)
+                        && !tg.header_rect.contains(start)
+                        && !tg.handle_rect.contains(start)
+                })
+            {
+                pending_activate = Some(tg.idx);
+                consumed_by_track_switch = true;
+            }
+
+            // 3) Interactive object editing on the active track.
+            if state.preview_bitmap.is_none() || consumed_by_width_handle || consumed_by_track_switch
+            {
+                if state.preview_bitmap.is_none() {
+                    crate::selection_canvas::clear(ui.ctx());
+                    ui.ctx().data_mut(|data| {
+                        data.remove::<CanvasDrag>(drag_id);
+                        data.remove::<CanvasPress>(press_id);
+                    });
+                    state.canvas_drag_target = None;
+                }
+                return;
+            }
+
             let mut geometry: Vec<_> = state
                 .preview_bounds
                 .iter()
@@ -339,26 +997,8 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                     state.overall_flip_v,
                 )
             };
-            // Resolve once on press, before the drag threshold. Crossing a
-            // different target later must never change the meaning of a gesture.
-            let raw_press = ui.input(|i| {
-                if i.key_pressed(egui::Key::Escape) {
-                    return None;
-                }
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        ..
-                    } => Some(*pos),
-                    _ => None,
-                })
-            });
-            let valid_press = raw_press.filter(|start| {
-                response.rect.contains(*start)
-                    && painter.clip_rect().contains(*start)
-                    && ui.ctx().layer_id_at(*start) == Some(ui.layer_id())
+            let valid_press = valid_press_all.filter(|start| {
+                !active_tg.header_rect.contains(*start) && !add_btn_rect.contains(*start)
             });
             if valid_press.is_some() {
                 crate::editor_navigation::set_focus(
@@ -801,7 +1441,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                                 &drag,
                                 content,
                                 pos - drag.start,
-                                snap,
+                                snap_step,
                                 25.4 / f64::from(dpi),
                             )
                         })
@@ -813,7 +1453,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                             &drag,
                             pos - drag.start,
                             f64::from(state.tape_width_px) * 25.4 / f64::from(dpi),
-                            snap,
+                            snap_step,
                             25.4 / f64::from(dpi),
                         );
                         if drag.gap {
@@ -821,9 +1461,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                             frame.gap_mm = (drag.frame.gap_mm
                                 + f64::from(pos.x - drag.start.x) / drag.pixels_per_mm)
                                 .max(0.0);
-                            if snap {
-                                frame.gap_mm = (frame.gap_mm * 10.0).round() / 10.0;
-                            }
+                            frame.gap_mm = quantize_mm(frame.gap_mm, snap_step).max(0.0);
                         }
                         Some(frame)
                     } else {
@@ -931,6 +1569,45 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                 ui.ctx().data_mut(|data| data.insert_temp(drag_id, drag));
             }
             if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                // If an object move drag was released over another label track, move it there!
+                if let Some(drag) = ui
+                    .ctx()
+                    .data_mut(|data| data.get_temp::<CanvasDrag>(drag_id))
+                    && drag.pointer_moved
+                    && !drag.resize
+                    && drag.rotation.is_none()
+                    && !drag.gap
+                    && drag.reorder.is_none()
+                    && let Some(release_pos) =
+                        raw_release.or_else(|| response.interact_pointer_pos()).or(hover_pointer)
+                    && let Some(target_tg) = track_geoms
+                        .iter()
+                        .find(|tg| !tg.is_active && tg.card_rect.contains(release_pos))
+                {
+                    if let Some(before) = drag.before {
+                        state.elements = before.elements;
+                        state.document_version = before.version;
+                    }
+                    let drop_x_mm = quantize_mm(
+                        f64::from(release_pos.x - target_tg.label_rect.left())
+                            / drag.pixels_per_mm.max(0.001),
+                        snap_step,
+                    )
+                    .max(0.0);
+                    let drop_y_mm = quantize_mm(
+                        f64::from(release_pos.y - target_tg.label_rect.top())
+                            / drag.pixels_per_mm.max(0.001),
+                        snap_step,
+                    )
+                    .max(0.0);
+                    pending_cross_track_drop = Some((
+                        state.active_track,
+                        drag.element,
+                        target_tg.idx,
+                        drop_x_mm,
+                        drop_y_mm,
+                    ));
+                }
                 ui.ctx().data_mut(|data| {
                     data.remove::<CanvasDrag>(drag_id);
                     data.remove::<CanvasPress>(press_id);
@@ -938,6 +1615,23 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                 state.canvas_drag_target = None;
             }
         });
+    if let Some((from_track, element_idx, to_track, x_mm, y_mm)) = pending_cross_track_drop {
+        state.move_element_to_track(from_track, element_idx, to_track, x_mm, y_mm);
+    } else if let Some(idx) = pending_activate {
+        state.activate_track(idx);
+    }
+    if let Some(idx) = pending_auto_width {
+        state.set_track_manual_width(idx, None);
+    }
+    if let Some(idx) = pending_duplicate {
+        state.duplicate_track(idx);
+    }
+    if let Some(idx) = pending_delete_prompt {
+        state.pending_delete_track = Some(idx);
+    }
+    if pending_add_track {
+        state.add_track();
+    }
     if let Some((tape, label)) = ruler_label {
         draw_rulers(
             ui.painter(),
@@ -960,15 +1654,88 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                     egui::pos2(scroll.inner_rect.left() - 10.0, y),
                     egui::pos2(scroll.inner_rect.left(), y),
                 ],
-                egui::Stroke::new(2.0, egui::Color32::from_rgb(30, 110, 160)),
+                egui::Stroke::new(2.0, crate::theme::ACCENT),
             );
         }
     }
+    show_delete_track_modal(ui.ctx(), state);
     if previous_hover != state.canvas_hover_target || previous_drag != state.canvas_drag_target {
         ui.ctx().request_repaint();
     }
     if can_edit && !state.overall_flip_h {
         keyboard_move(ui, state, dpi);
+    }
+}
+
+fn show_delete_track_modal(ctx: &egui::Context, state: &mut AppState) {
+    let Some(idx) = state.pending_delete_track else {
+        return;
+    };
+    let Some(track) = state.tracks.get(idx) else {
+        state.pending_delete_track = None;
+        return;
+    };
+    let is_only = state.tracks.len() <= 1;
+    let name = track.name.clone();
+    let count = track.elements.len();
+    let title = if is_only {
+        format!("Clear {name}?")
+    } else {
+        format!("Delete {name}?")
+    };
+    let body = if is_only {
+        format!(
+            "Remove all {count} object{} from {name} and reset its width to Auto?",
+            if count == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "Permanently delete {name} ({count} object{}) from this label stack?",
+            if count == 1 { "" } else { "s" }
+        )
+    };
+
+    let mut open = true;
+    let mut confirm = false;
+    let mut cancel = false;
+    let frame = egui::Frame::window(&ctx.global_style())
+        .fill(crate::theme::PANEL_BG)
+        .stroke(egui::Stroke::new(1.0, crate::theme::BORDER_STRONG))
+        .inner_margin(egui::Margin::same(16));
+    egui::Window::new(title)
+        .open(&mut open)
+        .frame(frame)
+        .fade_in(false)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_min_width(300.0);
+            ui.label(body);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                let action_text = if is_only { "Clear Label" } else { "Delete Label" };
+                let del_btn = egui::Button::new(
+                    egui::RichText::new(action_text)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(crate::theme::DANGER);
+                if ui.add(del_btn).clicked() {
+                    confirm = true;
+                }
+            });
+        });
+
+    if confirm {
+        state.pending_delete_track = None;
+        state.delete_track(idx);
+    } else if cancel || !open {
+        state.pending_delete_track = None;
     }
 }
 
@@ -1348,19 +2115,13 @@ fn dragged_frame(
     drag: &CanvasDrag,
     delta: egui::Vec2,
     height_mm: f64,
-    snap: bool,
+    snap_step: Option<f64>,
     minimum: f64,
 ) -> TextBox {
     let mut frame = drag.frame.clone();
     let dx = f64::from(delta.x) / drag.pixels_per_mm * if drag.flip_h { -1.0 } else { 1.0 };
     let dy = f64::from(delta.y) / drag.pixels_per_mm * if drag.flip_v { -1.0 } else { 1.0 };
-    let quantize = |value: f64| {
-        if snap {
-            (value * 10.0).round() / 10.0
-        } else {
-            value
-        }
-    };
+    let quantize = |value: f64| quantize_mm(value, snap_step);
     if drag.resize {
         frame.width_mm = quantize(frame.width_mm + dx).clamp(minimum, 10_000.0);
         frame.height_mm =
@@ -1487,7 +2248,7 @@ fn keyboard_move(ui: &egui::Ui, state: &mut AppState, dpi: u16) {
             &drag,
             delta,
             f64::from(state.tape_width_px) * 25.4 / f64::from(dpi),
-            true,
+            Some(0.1),
             25.4 / f64::from(dpi),
         );
         let mut candidate = state.elements[index].as_object().unwrap().clone();
@@ -1501,8 +2262,8 @@ fn keyboard_move(ui: &egui::Ui, state: &mut AppState, dpi: u16) {
 fn fit_zoom(original_size: egui::Vec2, canvas_size: egui::Vec2) -> f32 {
     let available = canvas_size
         - egui::vec2(
-            PADDING * 2.0 + RULER_WIDTH + HANDLE_MARGIN + 12.0,
-            PADDING * 2.0 + RULER_HEIGHT + 12.0,
+            PADDING * 2.0 + RULER_WIDTH + HANDLE_MARGIN + WIDTH_HANDLE_W + WIDTH_CALLOUT_W + 16.0,
+            PADDING * 2.0 + RULER_HEIGHT + TRACK_HEADER_H + ADD_BTN_H + 36.0,
         );
     (available.x.max(1.0) / original_size.x)
         .min(available.y.max(1.0) / original_size.y)
@@ -1571,7 +2332,7 @@ fn dragged_content(
     drag: &CanvasDrag,
     content: &ContentDrag,
     delta: egui::Vec2,
-    snap: bool,
+    snap_step: Option<f64>,
     minimum: f64,
 ) -> ContentBox {
     let mut result = content.original.clone();
@@ -1581,8 +2342,8 @@ fn dragged_content(
         // and anchoring its opposite corner, regardless of rotation/mirroring.
         let diagonal = content.corners[2] - content.corners[0];
         let mut scale = f64::from((diagonal + delta).dot(diagonal) / diagonal.length_sq().max(1.0));
-        if snap {
-            scale = (result.width_mm * scale * 10.0).round() / 10.0 / result.width_mm;
+        if snap_step.is_some() {
+            scale = quantize_mm(result.width_mm * scale, snap_step) / result.width_mm;
         }
         scale = scale.clamp(
             (minimum / result.width_mm).max(minimum / result.height_mm),
@@ -1593,8 +2354,8 @@ fn dragged_content(
         shift = diagonal * ((scale - 1.0) as f32 / 2.0);
     }
     let quantize = |value: f64| {
-        if snap && !drag.resize {
-            (value * 10.0).round() / 10.0
+        if !drag.resize {
+            quantize_mm(value, snap_step)
         } else {
             value
         }
@@ -1687,7 +2448,7 @@ fn draw_rulers(
     zoom: f32,
 ) {
     let pixels_per_mm = f32::from(dpi) / 25.4 * zoom;
-    let color = egui::Color32::from_gray(65);
+    let color = crate::theme::TEXT_SECONDARY;
     let font = egui::FontId::monospace(11.0);
     // Fixed gutters stay visible while the label scrolls in either direction.
     // Only tick coordinates follow the scrolled label's original pixel origin.
@@ -1699,6 +2460,10 @@ fn draw_rulers(
         egui::pos2(canvas.left(), viewport.top()),
         egui::pos2(viewport.left(), viewport.bottom()),
     );
+    let corner_band = egui::Rect::from_min_max(canvas.min, viewport.min);
+    painter.rect_filled(x_band, 0.0, crate::theme::RULER_BG);
+    painter.rect_filled(y_band, 0.0, crate::theme::RULER_BG);
+    painter.rect_filled(corner_band, 0.0, crate::theme::RULER_BG);
     let x_painter = painter.with_clip_rect(painter.clip_rect().intersect(x_band));
     let y_painter = painter.with_clip_rect(painter.clip_rect().intersect(y_band));
     y_painter.rect_filled(
@@ -1707,7 +2472,7 @@ fn draw_rulers(
             egui::pos2(y_band.right(), label.bottom()),
         ),
         0.0,
-        egui::Color32::from_gray(150),
+        crate::theme::RULER_TAPE_BG,
     );
     y_painter.rect_filled(
         egui::Rect::from_min_max(
@@ -1715,7 +2480,7 @@ fn draw_rulers(
             egui::pos2(y_band.right(), printable.bottom()),
         ),
         0.0,
-        egui::Color32::from_gray(235),
+        crate::theme::RULER_PRINTABLE_BG,
     );
     let text = |mm: f32, step: f32| {
         if step < 1.0 {
@@ -3140,10 +3905,10 @@ mod tests {
             ..TextBox::default()
         };
         let drag = drag(original, 18.0);
-        let moved = dragged_frame(&drag, egui::vec2(40.0, 20.0), 10.0, true, 0.15);
+        let moved = dragged_frame(&drag, egui::vec2(40.0, 20.0), 10.0, Some(0.1), 0.15);
         assert_eq!(moved.position, PositionMode::Relative);
         assert_eq!((moved.gap_mm, moved.y_mm), (5.0, 1.0));
-        let overlap = dragged_frame(&drag, egui::vec2(-80.0, 0.0), 10.0, true, 0.15);
+        let overlap = dragged_frame(&drag, egui::vec2(-80.0, 0.0), 10.0, Some(0.1), 0.15);
         assert_eq!(overlap.position, PositionMode::Relative);
         assert_eq!(overlap.gap_mm, 0.0);
     }
@@ -3158,14 +3923,14 @@ mod tests {
             },
             5.0,
         );
-        let moved = dragged_frame(&drag, egui::vec2(-200.0, 500.0), 10.0, false, 0.15);
+        let moved = dragged_frame(&drag, egui::vec2(-200.0, 500.0), 10.0, None, 0.15);
         assert_eq!((moved.x_mm, moved.y_mm), (0.0, 6.0));
         drag.flip_h = true;
         drag.flip_v = true;
-        let mirrored = dragged_frame(&drag, egui::vec2(-40.0, -20.0), 10.0, false, 0.15);
+        let mirrored = dragged_frame(&drag, egui::vec2(-40.0, -20.0), 10.0, None, 0.15);
         assert_eq!((mirrored.x_mm, mirrored.y_mm), (7.0, 1.0));
         drag.resize = true;
-        let resized = dragged_frame(&drag, egui::vec2(-40.0, -500.0), 10.0, false, 0.15);
+        let resized = dragged_frame(&drag, egui::vec2(-40.0, -500.0), 10.0, None, 0.15);
         assert_eq!(
             (resized.x_mm, resized.width_mm, resized.height_mm),
             (5.0, 12.0, 10.0)

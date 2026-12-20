@@ -21,8 +21,10 @@ pub const WINDOW_BG: Color32 = Color32::from_rgb(0x16, 0x17, 0x1b);
 pub const PANEL_BG: Color32 = Color32::from_rgb(0x1e, 0x20, 0x26);
 /// Raised surfaces: buttons, combos and text edits at rest.
 pub const FIELD_BG: Color32 = Color32::from_rgb(0x27, 0x2a, 0x32);
+pub const SURFACE: Color32 = FIELD_BG;
 /// Hovered raised surface.
 pub const FIELD_BG_HOVER: Color32 = Color32::from_rgb(0x2f, 0x33, 0x3d);
+pub const SURFACE_HOVER: Color32 = FIELD_BG_HOVER;
 /// Pressed / active raised surface.
 pub const FIELD_BG_ACTIVE: Color32 = Color32::from_rgb(0x38, 0x3d, 0x49);
 /// Subtle separators and outlines.
@@ -37,10 +39,14 @@ pub const DIVIDER: Color32 = Color32::from_rgb(0x62, 0x6a, 0x7a);
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xe9, 0xeb, 0xf1);
 /// Secondary text: captions, hints and disabled-but-legible states.
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xb4, 0xba, 0xc6);
+/// Muted metadata text.
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x82, 0x89, 0x97);
 /// The single accent hue: selection, toggles-on and primary actions.
 pub const ACCENT: Color32 = Color32::from_rgb(0x4f, 0x8c, 0xff);
 /// Accent hover tint.
 pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x6d, 0xa2, 0xff);
+/// Subtle accent surface tint for badges and active chips.
+pub const ACCENT_SUBTLE: Color32 = Color32::from_rgb(0x25, 0x37, 0x5c);
 /// Semantic status colors (status bar, printer states).
 pub const SUCCESS: Color32 = Color32::from_rgb(0x4a, 0xc2, 0x77);
 pub const WARNING: Color32 = Color32::from_rgb(0xe3, 0xa8, 0x3f);

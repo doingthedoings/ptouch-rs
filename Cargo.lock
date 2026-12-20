@@ -3266,6 +3266,7 @@ dependencies = [
  "rfd",
  "serde",
  "tempfile",
+ "toml",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
