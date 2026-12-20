@@ -115,7 +115,7 @@ pub const VECTOR_ICONS: &[VectorIcon] = &[
     },
     VectorIcon {
         id: "elec_protective_earth",
-        name: "Protective Earth (PE)",
+        name: "Protective Earth",
         category: SymbolCategory::Electrical,
         keywords: "pe protective earth ground safety electrical",
         svg_body: r##"<circle cx="32" cy="32" r="27" fill="none" stroke="#000" stroke-width="4.5"/><path d="M32 13V34M16 34H48M22 42H42M27 50H37" fill="none" stroke="#000" stroke-width="4.5" stroke-linecap="round"/>"##,
@@ -129,14 +129,14 @@ pub const VECTOR_ICONS: &[VectorIcon] = &[
     },
     VectorIcon {
         id: "elec_ac_wave",
-        name: "AC (Alternating Current)",
+        name: "AC Sine Wave",
         category: SymbolCategory::Electrical,
         keywords: "ac alternating current sine wave power voltage",
         svg_body: r##"<path d="M8 34C15 14 25 14 32 32C39 50 49 50 56 30" fill="none" stroke="#000" stroke-width="5.5" stroke-linecap="round"/>"##,
     },
     VectorIcon {
         id: "elec_dc_power",
-        name: "DC (Direct Current)",
+        name: "DC Current",
         category: SymbolCategory::Electrical,
         keywords: "dc direct current power voltage solid dashed",
         svg_body: r##"<path d="M8 22H56M8 42H20M26 42H38M44 42H56" fill="none" stroke="#000" stroke-width="5.5" stroke-linecap="round"/>"##,
@@ -227,7 +227,7 @@ pub const VECTOR_ICONS: &[VectorIcon] = &[
     },
     VectorIcon {
         id: "elec_bolt",
-        name: "Lightning / Power Bolt",
+        name: "Power Bolt",
         category: SymbolCategory::Electrical,
         keywords: "lightning bolt electricity high voltage shock power",
         svg_body: r##"<polygon points="37,4 13,36 30,36 25,60 51,26 34,26" fill="#000"/>"##,
@@ -236,14 +236,14 @@ pub const VECTOR_ICONS: &[VectorIcon] = &[
     // ==================== Safety & Warning Signage (ISO 7010) ====================
     VectorIcon {
         id: "warn_caution",
-        name: "Warning / Caution",
+        name: "Caution",
         category: SymbolCategory::SafetyWarning,
         keywords: "warning caution alert danger exclamation triangle safety",
         svg_body: r##"<polygon points="32,6 60,56 4,56" fill="none" stroke="#000" stroke-width="5" stroke-linejoin="round"/><path d="M32 23V40" stroke="#000" stroke-width="5.5" stroke-linecap="round"/><circle cx="32" cy="48.5" r="3.5" fill="#000"/>"##,
     },
     VectorIcon {
         id: "warn_high_voltage",
-        name: "High Voltage Warning",
+        name: "High Voltage",
         category: SymbolCategory::SafetyWarning,
         keywords: "high voltage shock electricity danger warning triangle safety",
         svg_body: r##"<polygon points="32,6 60,56 4,56" fill="none" stroke="#000" stroke-width="4.5" stroke-linejoin="round"/><polygon points="34,19 22,37 31,37 28,51 42,32 33,32" fill="#000"/>"##,
@@ -257,14 +257,14 @@ pub const VECTOR_ICONS: &[VectorIcon] = &[
     },
     VectorIcon {
         id: "warn_hot_surface",
-        name: "Hot Surface Warning",
+        name: "Hot Surface",
         category: SymbolCategory::SafetyWarning,
         keywords: "hot surface burn heat thermal warning triangle safety",
         svg_body: r##"<polygon points="32,6 60,56 4,56" fill="none" stroke="#000" stroke-width="4.5" stroke-linejoin="round"/><path d="M18 48H46M24 43C21 38 27 33 24 27M32 43C29 38 35 33 32 27M40 43C37 38 43 33 40 27" fill="none" stroke="#000" stroke-width="3.2" stroke-linecap="round"/>"##,
     },
     VectorIcon {
         id: "warn_flammable",
-        name: "Flammable / Fire Hazard",
+        name: "Flammable",
         category: SymbolCategory::SafetyWarning,
         keywords: "flammable fire flame combustible warning triangle safety",
         svg_body: r##"<polygon points="32,6 60,56 4,56" fill="none" stroke="#000" stroke-width="4.5" stroke-linejoin="round"/><path d="M32 22C36 30 43 33 41 44C40 49 36 51 32 51C27 51 23 48 23 42C23 36 28 32 28 28C30 30 31 32 31 34C33 30 31 25 32 22Z" fill="#000"/>"##,
@@ -299,14 +299,14 @@ pub const VECTOR_ICONS: &[VectorIcon] = &[
     },
     VectorIcon {
         id: "warn_eye_ppe",
-        name: "Eye Protection Required",
+        name: "Eye PPE",
         category: SymbolCategory::SafetyWarning,
         keywords: "eye glasses goggles ppe safety protection mandatory",
         svg_body: r##"<circle cx="32" cy="32" r="27" fill="none" stroke="#000" stroke-width="4"/><rect x="12" y="25" width="16" height="14" rx="4" fill="none" stroke="#000" stroke-width="4"/><rect x="36" y="25" width="16" height="14" rx="4" fill="none" stroke="#000" stroke-width="4"/><path d="M28 31H36" stroke="#000" stroke-width="4"/>"##,
     },
     VectorIcon {
         id: "warn_ear_ppe",
-        name: "Hearing Protection Required",
+        name: "Hearing PPE",
         category: SymbolCategory::SafetyWarning,
         keywords: "ear hearing noise muffs ppe safety protection mandatory",
         svg_body: r##"<circle cx="32" cy="32" r="27" fill="none" stroke="#000" stroke-width="4"/><path d="M16 36V30A16 16 0 0 1 48 30V36" fill="none" stroke="#000" stroke-width="4.5"/><rect x="11" y="33" width="9" height="14" rx="4" fill="#000"/><rect x="44" y="33" width="9" height="14" rx="4" fill="#000"/>"##,
@@ -336,7 +336,7 @@ pub const VECTOR_ICONS: &[VectorIcon] = &[
     },
     VectorIcon {
         id: "prohib_no_entry",
-        name: "Do Not Enter / No Entry",
+        name: "No Entry",
         category: SymbolCategory::ProhibitedSignage,
         keywords: "no entry stop do not enter restricted prohibited sign",
         svg_body: r##"<circle cx="32" cy="32" r="26" fill="#000"/><rect x="13" y="26" width="38" height="12" rx="2" fill="#fff"/>"##,
@@ -364,7 +364,7 @@ pub const VECTOR_ICONS: &[VectorIcon] = &[
     },
     VectorIcon {
         id: "prohib_no_trash",
-        name: "Do Not Throw Away (WEEE)",
+        name: "No Trash",
         category: SymbolCategory::ProhibitedSignage,
         keywords: "weee trash bin recycle electronics dispose prohibited sign",
         svg_body: r##"<path d="M18 18H46L43 52H21ZM14 18H50M26 12H38M10 14L54 54M54 14L10 54" fill="none" stroke="#000" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>"##,
@@ -429,7 +429,7 @@ pub const VECTOR_ICONS: &[VectorIcon] = &[
     },
     VectorIcon {
         id: "it_hdmi_display",
-        name: "Monitor / Display / HDMI",
+        name: "Monitor / HDMI",
         category: SymbolCategory::ElectronicsIt,
         keywords: "monitor screen display tv hdmi video av electronics",
         svg_body: r##"<rect x="6" y="10" width="52" height="34" rx="3" fill="none" stroke="#000" stroke-width="4.5"/><path d="M32 44V54M20 54H44" fill="none" stroke="#000" stroke-width="5" stroke-linecap="round"/>"##,
@@ -934,7 +934,7 @@ pub fn show_symbol_picker(ctx: &egui::Context, state: &mut AppState) {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                             for icon in &matching_icons {
-                                let tile_size = egui::vec2(84.0, 74.0);
+                                let tile_size = egui::vec2(96.0, 76.0);
                                 let (rect, resp) = ui.allocate_exact_size(tile_size, egui::Sense::click());
                                 let fill = if resp.hovered() {
                                     crate::theme::ACCENT_SUBTLE

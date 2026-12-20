@@ -143,7 +143,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
     if let Some(stored) = ui.ctx().data_mut(|data| data.get_temp::<bool>(snap_id)) {
         state.snap_enabled = stored;
     }
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         if ui
             .add_enabled(!active_gesture, egui::Button::new("Fit"))
             .on_hover_text("Fit the active label cleanly inside the canvas viewport")
@@ -179,7 +179,24 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
             egui::RichText::new(format!("{:.0}%", state.zoom * 100.0))
                 .color(crate::theme::TEXT_SECONDARY),
         );
-        ui.separator();
+        ui.add_space(8.0);
+        let active_name = state
+            .tracks
+            .get(state.active_track)
+            .map(|t| t.name.as_str())
+            .unwrap_or("Label 1");
+        ui.label(
+            egui::RichText::new(format!(
+                "{} label{} · Active: {}",
+                state.tracks.len(),
+                if state.tracks.len() == 1 { "" } else { "s" },
+                active_name
+            ))
+            .small()
+            .color(crate::theme::ACCENT_HOVER),
+        );
+    });
+    ui.horizontal(|ui| {
         ui.add_enabled_ui(!active_gesture, |ui| {
             ui.checkbox(&mut state.snap_enabled, "Snap")
                 .on_hover_text("Snap dragged objects and label widths to the grid increment");
@@ -232,22 +249,6 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
             ui.toggle_value(&mut state.positions_open, "Positions")
                 .on_hover_text("Open the exact coordinates inspector table");
         });
-        ui.separator();
-        let active_name = state
-            .tracks
-            .get(state.active_track)
-            .map(|t| t.name.as_str())
-            .unwrap_or("Label 1");
-        ui.label(
-            egui::RichText::new(format!(
-                "{} label{} · Active: {}",
-                state.tracks.len(),
-                if state.tracks.len() == 1 { "" } else { "s" },
-                active_name
-            ))
-            .small()
-            .color(crate::theme::ACCENT_HOVER),
-        );
     });
     let snap = state.snap_enabled;
     let snap_step = state
@@ -596,16 +597,18 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                         egui::Color32::WHITE,
                     );
                 } else {
-                    let hint = if tg.is_active {
-                        "Empty label — add text/shapes or drag the right edge"
+                    let hint = if tg.label_rect.width() < 190.0 {
+                        "Empty label"
+                    } else if tg.is_active {
+                        "Empty label — add objects or drag right edge"
                     } else {
-                        "Empty label — click to activate or drop objects here"
+                        "Click to activate or drop objects here"
                     };
-                    painter.text(
+                    painter.with_clip_rect(tg.label_rect).text(
                         tg.label_rect.center(),
                         egui::Align2::CENTER_CENTER,
                         hint,
-                        egui::FontId::proportional(12.0),
+                        egui::FontId::proportional(11.5),
                         egui::Color32::from_gray(130),
                     );
                 }
@@ -834,8 +837,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
             }
 
             // Big `[ + Add Label ]` button always directly below the last label!
-            let add_w = (max_display_w + WIDTH_HANDLE_W + WIDTH_CALLOUT_W + 6.0)
-                .clamp(320.0, (viewport_size.x - PADDING * 2.0).max(320.0));
+            let add_w = (max_display_w + WIDTH_HANDLE_W + WIDTH_CALLOUT_W + 6.0).clamp(220.0, 320.0);
             let add_btn_rect = egui::Rect::from_min_size(
                 egui::pos2(rect.min.x + PADDING - TRACK_CARD_PAD, y_cursor),
                 egui::vec2(add_w + TRACK_CARD_PAD * 2.0, ADD_BTN_H),
@@ -2260,13 +2262,14 @@ fn keyboard_move(ui: &egui::Ui, state: &mut AppState, dpi: u16) {
 }
 
 fn fit_zoom(original_size: egui::Vec2, canvas_size: egui::Vec2) -> f32 {
-    let available = canvas_size
-        - egui::vec2(
-            PADDING * 2.0 + RULER_WIDTH + HANDLE_MARGIN + WIDTH_HANDLE_W + WIDTH_CALLOUT_W + 16.0,
-            PADDING * 2.0 + RULER_HEIGHT + TRACK_HEADER_H + ADD_BTN_H + 36.0,
-        );
-    (available.x.max(1.0) / original_size.x)
-        .min(available.y.max(1.0) / original_size.y)
+    let avail_x = (canvas_size.x
+        - (PADDING * 2.0 + RULER_WIDTH + WIDTH_HANDLE_W + WIDTH_CALLOUT_W + 24.0))
+        .max(160.0);
+    let avail_y = (canvas_size.y
+        - (PADDING * 2.0 + RULER_HEIGHT + TRACK_HEADER_H + ADD_BTN_H + 36.0))
+        .max(84.0);
+    (avail_x / original_size.x.max(1.0))
+        .min(avail_y / original_size.y.max(1.0))
         .clamp(f32::EPSILON, 10.0)
 }
 

@@ -38,6 +38,7 @@ pub enum ToolbarAction {
     RefreshPrinter,
     TogglePrinterDrawer,
     OpenPrintPreview,
+    #[allow(dead_code)]
     Print,
     Feed,
     Cancel,
@@ -140,99 +141,99 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         {
             action = Some(ToolbarAction::Redo);
         }
-        ui.separator();
-        for (label, tip, command) in [
-            (
-                "Add Text",
-                "Insert a new text box onto the active label",
-                ToolbarAction::AddText,
-            ),
-            (
-                "Add Image",
-                "Insert a PNG, JPEG, or SVG image onto the active label",
-                ToolbarAction::AddImage,
-            ),
-            (
-                "Cut Mark",
-                "Add a printed vertical guide line (visual guide only; does not trigger the cutter)",
-                ToolbarAction::CutMark,
-            ),
-        ] {
-            if ui.button(label).on_hover_text(tip).clicked() {
-                action = Some(command);
-            }
-        }
+        ui.add_space(4.0);
         if ui
-            .add_enabled(state.is_free_layout(), egui::Button::new("Add Line"))
-            .on_hover_text("Add a printed line onto the active label (free layout only)")
+            .button("Add Text")
+            .on_hover_text("Insert a new text box onto the active label")
             .clicked()
         {
-            action = Some(ToolbarAction::AddLine);
+            action = Some(ToolbarAction::AddText);
         }
-        ui.add_enabled_ui(state.is_free_layout(), |ui| {
-            ui.menu_button("Add Shape", |ui| {
-                for (label, command) in [
-                    ("Rectangle", ToolbarAction::AddRectangle),
-                    ("Ellipse", ToolbarAction::AddEllipse),
-                    ("Circle", ToolbarAction::AddCircle),
-                    ("Triangle", ToolbarAction::AddTriangle),
-                ] {
-                    if ui.button(label).clicked() {
-                        action = Some(command);
-                        ui.close();
-                    }
-                }
-            })
-            .response
-            .on_hover_text("Insert a geometric shape (rectangle, ellipse, circle, or triangle)");
-            ui.menu_button("Add Frame", |ui| {
-                ui.label("Geometric");
-                for &kind in ptouch_render::frame::FrameKind::GEOMETRIC {
-                    if ui.button(kind.label()).clicked() {
-                        action = Some(ToolbarAction::AddFrame(kind));
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                ui.label("Decorative");
-                for &kind in ptouch_render::frame::FrameKind::DECORATIVE {
-                    if ui.button(kind.label()).clicked() {
-                        action = Some(ToolbarAction::AddFrame(kind));
-                        ui.close();
-                    }
-                }
-            })
-            .response
-            .on_hover_text(
-                "Insert a standalone decorative or geometric frame object (distinct from a tight text-box outline border)",
-            );
+        if ui
+            .button("Add Image")
+            .on_hover_text("Insert a PNG, JPEG, or SVG image onto the active label")
+            .clicked()
+        {
+            action = Some(ToolbarAction::AddImage);
+        }
+        ui.menu_button("Insert", |ui| {
             if ui
-                .button("Add Table")
-                .on_hover_text("Insert a native grid table onto the active label")
+                .add_enabled(state.is_free_layout(), egui::Button::new("Line"))
+                .on_hover_text("Add a printed line (free layout only)")
                 .clicked()
             {
-                action = Some(ToolbarAction::AddTable);
+                action = Some(ToolbarAction::AddLine);
+                ui.close();
             }
-            ui.menu_button("Add Barcode", |ui| {
-                ui.label("2D Matrix");
-                for &sym in ptouch_render::barcode::BarcodeSymbology::TWO_D {
-                    if ui.button(sym.label()).clicked() {
-                        action = Some(ToolbarAction::AddBarcode(sym));
-                        ui.close();
+            ui.add_enabled_ui(state.is_free_layout(), |ui| {
+                ui.menu_button("Shape", |ui| {
+                    for (label, command) in [
+                        ("Rectangle", ToolbarAction::AddRectangle),
+                        ("Ellipse", ToolbarAction::AddEllipse),
+                        ("Circle", ToolbarAction::AddCircle),
+                        ("Triangle", ToolbarAction::AddTriangle),
+                    ] {
+                        if ui.button(label).clicked() {
+                            action = Some(command);
+                            ui.close();
+                        }
                     }
-                }
-                ui.separator();
-                ui.label("1D Linear");
-                for &sym in ptouch_render::barcode::BarcodeSymbology::ONE_D {
-                    if ui.button(sym.label()).clicked() {
-                        action = Some(ToolbarAction::AddBarcode(sym));
-                        ui.close();
+                });
+                ui.menu_button("Frame", |ui| {
+                    ui.label("Geometric");
+                    for &kind in ptouch_render::frame::FrameKind::GEOMETRIC {
+                        if ui.button(kind.label()).clicked() {
+                            action = Some(ToolbarAction::AddFrame(kind));
+                            ui.close();
+                        }
                     }
+                    ui.separator();
+                    ui.label("Decorative");
+                    for &kind in ptouch_render::frame::FrameKind::DECORATIVE {
+                        if ui.button(kind.label()).clicked() {
+                            action = Some(ToolbarAction::AddFrame(kind));
+                            ui.close();
+                        }
+                    }
+                });
+                if ui
+                    .button("Table")
+                    .on_hover_text("Insert a native grid table onto the active label")
+                    .clicked()
+                {
+                    action = Some(ToolbarAction::AddTable);
+                    ui.close();
                 }
-            })
-            .response
-            .on_hover_text("Insert a 1D barcode or 2D QR/DataMatrix code");
-        });
+                ui.menu_button("Barcode / QR", |ui| {
+                    ui.label("2D Matrix");
+                    for &sym in ptouch_render::barcode::BarcodeSymbology::TWO_D {
+                        if ui.button(sym.label()).clicked() {
+                            action = Some(ToolbarAction::AddBarcode(sym));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.label("1D Linear");
+                    for &sym in ptouch_render::barcode::BarcodeSymbology::ONE_D {
+                        if ui.button(sym.label()).clicked() {
+                            action = Some(ToolbarAction::AddBarcode(sym));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            if ui
+                .button("Cut Mark (printed guide)")
+                .on_hover_text("Add a printed vertical guide line (visual only; does not trigger the cutter)")
+                .clicked()
+            {
+                action = Some(ToolbarAction::CutMark);
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Insert a line, geometric shape, standalone decorative frame, table, barcode/QR, or printed cut guide");
         if ui
             .add(egui::Button::selectable(
                 state.symbol_picker.open,
@@ -248,7 +249,7 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         if !state.is_free_layout() && ui.button("Padding").clicked() {
             action = Some(ToolbarAction::Padding);
         }
-        ui.separator();
+        ui.add_space(4.0);
         let ready = state.printer_ready_for_output();
         let has_printable = crate::output_tools::preview_ready(state)
             || state.any_printable_track()
@@ -306,7 +307,7 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         {
             action = Some(ToolbarAction::Cancel);
         }
-        ui.separator();
+        ui.add_space(4.0);
 
         // Compact live printer status indicator pill + quick refresh for cartridge swaps.
         let (pill_dot, pill_text, pill_tip) = if state.printer_connected {
@@ -325,13 +326,13 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
             };
             (
                 crate::theme::SUCCESS,
-                format!("● {model} · {w_str}mm · {} DPI", state.target_dpi()),
+                format!("   {model} · {w_str}mm · {} DPI", state.target_dpi()),
                 "Printer connected — click to expand or collapse connection controls in the sidebar",
             )
         } else if state.connecting {
             (
                 crate::theme::ACCENT,
-                "● Connecting…".to_string(),
+                "   Connecting…".to_string(),
                 "Querying printer status…",
             )
         } else {
@@ -341,19 +342,23 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
                 .unwrap_or("Not connected");
             (
                 crate::theme::WARNING,
-                format!("● {status}"),
+                format!("   {status}"),
                 "Click to open printer connection controls in the sidebar",
             )
         };
-        if ui
+        let pill_resp = ui
             .add(
                 egui::Button::new(egui::RichText::new(pill_text).small().color(pill_dot))
                     .fill(crate::theme::CARD_BG)
                     .stroke(egui::Stroke::new(1.0, crate::theme::BORDER)),
             )
-            .on_hover_text(pill_tip)
-            .clicked()
-        {
+            .on_hover_text(pill_tip);
+        ui.painter().circle_filled(
+            egui::pos2(pill_resp.rect.left() + 9.0, pill_resp.rect.center().y),
+            3.5,
+            pill_dot,
+        );
+        if pill_resp.clicked() {
             action = Some(ToolbarAction::TogglePrinterDrawer);
         }
         if state.printer_cmd_tx.is_some()
