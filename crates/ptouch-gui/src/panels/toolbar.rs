@@ -45,6 +45,7 @@ pub enum ToolbarAction {
     AddSymbol(String),
     CutMark,
     Padding,
+    OpenPrintPreview,
     Print,
     Feed,
     Cancel,
@@ -245,19 +246,27 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         }
         ui.separator();
         let ready = state.printer_ready_for_output();
-        let bitmap = crate::output_tools::preview_ready(state);
-        if ui
-            .add_enabled(
-                ready && bitmap,
-                egui::Button::new(if state.printer_target.is_network() {
-                    "Print…"
-                } else {
-                    "Print"
-                }),
+        let has_printable =
+            crate::output_tools::preview_ready(state) || state.print_preview.csv_batch.is_some();
+        let print_btn = if has_printable {
+            egui::Button::new(
+                egui::RichText::new("Print…")
+                    .strong()
+                    .color(egui::Color32::WHITE),
             )
+            .fill(crate::theme::ACCENT)
+        } else {
+            egui::Button::new("Print…")
+        };
+        if ui
+            .add_enabled(has_printable, print_btn)
+            .on_hover_text(
+                "Open Print Preview to choose copies, cut mode, margin, and confirm before printing (Ctrl+P)",
+            )
+            .on_disabled_hover_text("Add content to a label before printing.")
             .clicked()
         {
-            action = Some(ToolbarAction::Print);
+            action = Some(ToolbarAction::OpenPrintPreview);
         }
         if ui
             .add_enabled(
@@ -551,6 +560,10 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
             state.elements.push(LabelElement::Padding { pixels: 20 });
             state.selected_element = Some(state.elements.len() - 1);
             state.mark_dirty();
+        }
+        ToolbarAction::OpenPrintPreview => {
+            state.print_preview.open = true;
+            state.print_preview.needs_refresh = true;
         }
         ToolbarAction::Print => {
             if state.printer_target.is_network() {

@@ -10,8 +10,9 @@ use log::{error, info};
 use ptouch_render::text::TextRenderer;
 
 use crate::panels;
+use crate::print_preview::PrintPreviewAction;
 use crate::printer_worker;
-use crate::state::{AppState, PrinterEvent, PrinterResponse};
+use crate::state::{AppState, PrinterCommand, PrinterEvent, PrinterResponse};
 
 /// The main P-Touch GUI application.
 pub struct PtouchApp {
@@ -22,17 +23,31 @@ pub struct PtouchApp {
     /// Receiver for responses from the printer worker thread.
     resp_rx: mpsc::Receiver<PrinterEvent>,
     smoke_frames: Option<u8>,
+    shot_capture: Option<(std::path::PathBuf, u8)>,
 }
 
 impl PtouchApp {
+    #[cfg(test)]
+    pub(crate) fn from_parts(state: AppState, resp_rx: mpsc::Receiver<PrinterEvent>) -> Self {
+        Self {
+            state,
+            renderer: TextRenderer::new(),
+            resp_rx,
+            smoke_frames: None,
+            shot_capture: None,
+        }
+    }
+
     /// Create a new application instance.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         smoke_test: bool,
         offline: bool,
         network: Option<std::net::IpAddr>,
+        initial_layout: Option<std::path::PathBuf>,
     ) -> Self {
         crate::graphics::notify_wayland_startup(cc);
+        crate::theme::apply(&cc.egui_ctx);
         setup_fallback_fonts(&cc.egui_ctx);
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -63,6 +78,10 @@ impl PtouchApp {
             } else {
                 crate::state::PrinterTarget::Usb
             };
+
+        let shot_capture = std::env::var_os("PTOUCH_GUI_SHOT")
+            .filter(|v| !v.is_empty())
+            .map(|v| (std::path::PathBuf::from(v), 0u8));
         let mut app = Self {
             state: AppState {
                 printer_target,
@@ -80,9 +99,19 @@ impl PtouchApp {
             renderer: TextRenderer::new(),
             resp_rx,
             smoke_frames: smoke_test.then_some(0),
+            shot_capture,
         };
         if app.state.printer_target.is_network() {
             app.state.request_printer_status();
+        }
+        if let Some(path) = initial_layout
+            && let Err(error) = crate::file_workflow::open_path(&mut app.state, &path)
+        {
+            app.state.status_message = format!("Cannot open {}: {error}", path.display());
+        }
+        if std::env::var_os("PTOUCH_GUI_OPEN_PRINT_PREVIEW").is_some() {
+            app.state.print_preview.open = true;
+            app.state.print_preview.needs_refresh = true;
         }
         app
     }
@@ -359,6 +388,305 @@ impl PtouchApp {
             }
         }
     }
+
+    /// Rebuild `editor_items` in Print Preview from the current editor labels.
+    pub(crate) fn refresh_print_preview_items(&mut self) {
+        self.state.print_preview.needs_refresh = false;
+        self.state.print_preview.editor_items.clear();
+
+        let doc = self.state.document();
+        if doc.elements.is_empty() {
+            return;
+        }
+        let summary = self
+            .state
+            .document_session
+            .current_path()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Current label".to_string());
+        match crate::print_preview::render_preview_item(
+            1,
+            summary,
+            &doc,
+            self.state.tape_width_px,
+            self.state.target_dpi(),
+            &mut self.renderer,
+            None,
+            Some(0),
+        ) {
+            Ok(item) => self.state.print_preview.editor_items.push(item),
+            Err(err) => {
+                self.state.status_message = err;
+            }
+        }
+    }
+
+    /// Render a `LabelDocument` with calibration (and optional output range for
+    /// single-label editor prints) into printer raster lines.
+    fn render_doc_for_print(
+        &mut self,
+        doc: &ptouch_render::document::LabelDocument,
+        apply_range: bool,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let dpi = self.state.target_dpi();
+        let rendered = ptouch_render::document::render_document(
+            doc,
+            self.state.tape_width_px,
+            dpi,
+            &mut self.renderer,
+        )
+        .map_err(|e| e.to_string())?;
+        let bitmap = rendered
+            .bitmap
+            .ok_or_else(|| "The label has no printable pixels.".to_string())?;
+        let cropped = if apply_range {
+            let range = self
+                .state
+                .output_range
+                .range()
+                .map_err(|e| e.to_string())?;
+            ptouch_render::output_range::apply_output_range(&bitmap, dpi, range)
+                .map_err(|e| e.to_string())?
+        } else {
+            std::borrow::Cow::Borrowed(&bitmap)
+        };
+        let calibrated = if self.state.calibration_enabled {
+            ptouch_render::calibration::apply_calibration(
+                &cropped,
+                dpi,
+                Some(self.state.calibration.offset_mm),
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            cropped.into_owned()
+        };
+        Ok(ptouch_render::raster::bitmap_to_raster_lines(
+            &calibrated,
+            self.state.printer_max_px,
+        ))
+    }
+
+    /// Submit either all previewed items (× `copies`) or a single item (× 1)
+    /// to the printer worker with the selected `CutMode` and `MarginPreset`.
+    pub(crate) fn submit_print_preview_job(&mut self, single_index: Option<usize>) {
+        if !self.state.printer_ready_for_output() {
+            return;
+        }
+        let Some(tx) = self.state.printer_cmd_tx.clone() else {
+            return;
+        };
+
+        let copies = if single_index.is_some() {
+            1usize
+        } else {
+            usize::from(self.state.print_preview.copies.max(1))
+        };
+        let cut_mode = self.state.print_preview.cut_mode;
+        let margin_dots = self.state.print_preview.margin.dots();
+        let base_doc = self.state.document();
+        let is_csv = self.state.print_preview.csv_batch.is_some();
+
+        // Collect (doc, apply_range) for each selected item.
+        let mut docs: Vec<(ptouch_render::document::LabelDocument, bool)> = Vec::new();
+        if let Some(csv) = &self.state.print_preview.csv_batch {
+            let indices: Vec<usize> = match single_index {
+                Some(idx) => vec![idx],
+                None => (0..csv.rows.len()).collect(),
+            };
+            for idx in indices {
+                let Some(row) = csv.rows.get(idx) else {
+                    continue;
+                };
+                let mut row_doc = base_doc.clone();
+                if let Some(values) = &row.values {
+                    row_doc.apply_values(values);
+                }
+                docs.push((row_doc, false));
+            }
+        } else {
+            // Editor label(s): single document in Phase 1 (multi-track in Phase 2).
+            if single_index.is_none() || single_index == Some(0) {
+                if !base_doc.elements.is_empty() {
+                    docs.push((base_doc, true));
+                }
+            }
+        }
+
+        if docs.is_empty() {
+            self.state.status_message = "No printable labels selected.".into();
+            return;
+        }
+
+        let mut base_rasters: Vec<Vec<Vec<u8>>> = Vec::with_capacity(docs.len());
+        for (doc, apply_range) in &docs {
+            match self.render_doc_for_print(doc, *apply_range) {
+                Ok(lines) => base_rasters.push(lines),
+                Err(err) => {
+                    self.state.status_message = format!("Render error: {err}");
+                    return;
+                }
+            }
+        }
+
+        // Expand copies in order (for each copy, print the sequence of labels).
+        let mut pages: Vec<Vec<Vec<u8>>> = Vec::with_capacity(base_rasters.len() * copies);
+        for _ in 0..copies {
+            for raster in &base_rasters {
+                pages.push(raster.clone());
+            }
+        }
+
+        let total = pages.len();
+        let cancellation = ptouch_core::CancellationToken::default();
+        self.state.cancellation = Some(cancellation.clone());
+        let bluetooth = self.state.printer_target.is_bluetooth();
+        let options = ptouch_core::protocol::JobOptions {
+            media_width: self.state.tape_width_mm,
+            chain_print: !bluetooth && cut_mode == ptouch_core::protocol::CutMode::NoCut,
+            precut: !bluetooth
+                && matches!(
+                    cut_mode,
+                    ptouch_core::protocol::CutMode::FullCutEach
+                        | ptouch_core::protocol::CutMode::HalfCutCoil
+                ),
+            half_cut: cut_mode == ptouch_core::protocol::CutMode::HalfCutCoil,
+            special_tape: cut_mode == ptouch_core::protocol::CutMode::NoCut,
+            cut_mode,
+            trailing_margin_dots: Some(margin_dots),
+            quality: self.state.print_quality,
+        };
+
+        let network_job = ptouch_core::network::NetworkJob {
+            copies: (copies as u32).clamp(1, 100),
+            half_cut: cut_mode == ptouch_core::protocol::CutMode::HalfCutCoil,
+            chain: matches!(
+                cut_mode,
+                ptouch_core::protocol::CutMode::ContinuousStrip
+                    | ptouch_core::protocol::CutMode::NoCut
+            ),
+        };
+        let send_result = if total == 1 {
+            tx.send(PrinterCommand::Print {
+                raster_lines: pages.into_iter().next().unwrap(),
+                options,
+                network_job,
+                preview_status: self.state.preview_status.clone(),
+                target: self.state.printer_target.clone(),
+                cancellation,
+            })
+        } else {
+            tx.send(PrinterCommand::PrintBatch {
+                raster_rows: pages,
+                options,
+                preview_status: self.state.preview_status.clone(),
+                target: self.state.printer_target.clone(),
+                cancellation,
+            })
+        };
+
+        if send_result.is_err() {
+            self.state.cancellation = None;
+            self.state.printer_connected = false;
+            self.state.status_message =
+                "Printer connection is unavailable. Restart the program.".into();
+            return;
+        }
+
+        self.state.operation_in_progress = true;
+        self.state.status_message = if total == 1 {
+            "Printing 1 label…".into()
+        } else if is_csv {
+            format!("Printing batch ({total} labels)…")
+        } else {
+            format!("Printing {total} labels…")
+        };
+    }
+
+    fn handle_print_preview(&mut self, ctx: &egui::Context) {
+        if !self.state.print_preview.open {
+            return;
+        }
+        if self.state.print_preview.needs_refresh && self.state.print_preview.csv_batch.is_none() {
+            self.refresh_print_preview_items();
+        }
+        let actions = crate::print_preview::show_print_preview(ctx, &mut self.state);
+        for action in actions {
+            match action {
+                PrintPreviewAction::ConfirmPrintAll => {
+                    self.submit_print_preview_job(None);
+                }
+                PrintPreviewAction::PrintSingleItem(idx) => {
+                    self.submit_print_preview_job(Some(idx));
+                }
+                PrintPreviewAction::LoadCsv(path) => {
+                    match crate::print_preview::load_csv_batch(
+                        &self.state.document(),
+                        &path,
+                        self.state.tape_width_px,
+                        self.state.target_dpi(),
+                    ) {
+                        Ok(batch) => {
+                            let count = batch.rows.len();
+                            self.state.print_preview.csv_batch = Some(batch);
+                            self.state.print_preview.needs_refresh = false;
+                            self.state.status_message = format!(
+                                "Loaded {} ({count} rows)",
+                                path.file_name()
+                                    .unwrap_or(path.as_os_str())
+                                    .to_string_lossy()
+                            );
+                        }
+                        Err(err) => {
+                            self.state.status_message = format!("CSV error: {err}");
+                        }
+                    }
+                }
+                PrintPreviewAction::ClearCsv => {
+                    self.state.print_preview.csv_batch = None;
+                    self.state.print_preview.needs_refresh = true;
+                    self.state.status_message = "Cleared CSV batch".into();
+                }
+            }
+        }
+    }
+
+    fn handle_screenshot_capture(&mut self, ctx: &egui::Context) {
+        let Some((path, frames)) = &mut self.shot_capture else {
+            return;
+        };
+        let mut captured = false;
+        ctx.input(|i| {
+            for event in &i.events {
+                if let egui::Event::Screenshot { image, .. } = event {
+                    let rgba: Vec<u8> = image
+                        .pixels
+                        .iter()
+                        .flat_map(|c| [c.r(), c.g(), c.b(), c.a()])
+                        .collect();
+                    if let Some(buf) = image::RgbaImage::from_raw(
+                        image.width() as u32,
+                        image.height() as u32,
+                        rgba,
+                    ) {
+                        let _ = buf.save(path.as_path());
+                    }
+                    captured = true;
+                }
+            }
+        });
+        if captured {
+            self.shot_capture = None;
+            self.state.close_approved = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        *frames += 1;
+        if *frames == 4 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+        ctx.request_repaint();
+    }
 }
 
 impl PtouchApp {
@@ -603,6 +931,8 @@ impl PtouchApp {
         }
 
         panels::info::show(&ctx, &mut self.state.info_open);
+        self.handle_print_preview(&ctx);
+        self.handle_screenshot_capture(&ctx);
         let selection = self.state.selected_indices();
         self.state.history.set_selection_set(&selection);
         panels::coordinates::show(&ctx, &mut self.state);
@@ -671,6 +1001,11 @@ fn file_shortcut(ctx: &egui::Context) -> Option<panels::toolbar::ToolbarAction> 
             egui::Modifiers::COMMAND,
             egui::Key::N,
             panels::toolbar::ToolbarAction::New,
+        ),
+        (
+            egui::Modifiers::COMMAND,
+            egui::Key::P,
+            panels::toolbar::ToolbarAction::OpenPrintPreview,
         ),
     ] {
         if ctx
@@ -854,6 +1189,7 @@ mod tests {
                 renderer: TextRenderer::new(),
                 resp_rx: rx,
                 smoke_frames: None,
+                shot_capture: None,
             },
             tx,
         )

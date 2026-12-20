@@ -101,7 +101,29 @@ pub fn open_path(state: &mut AppState, path: &Path) -> Result<(), String> {
         .opened(path.to_path_buf(), &state.document());
     state.file_baseline_pending = true;
     state.history = Default::default();
+    state.print_preview.reset();
     state.recent_files.remember(path);
+    if let Some(csv_path) = crate::print_preview::adjacent_csv(path) {
+        match crate::print_preview::load_csv_batch(
+            &state.document(),
+            &csv_path,
+            state.tape_width_px,
+            state.target_dpi(),
+        ) {
+            Ok(batch) => {
+                let count = batch.rows.len();
+                state.print_preview.csv_batch = Some(batch);
+                state.print_preview.open = true;
+                state.print_preview.needs_refresh = false;
+                state.status_message = format!("Opened {} ({count} CSV rows)", file_name(path));
+                return Ok(());
+            }
+            Err(err) => {
+                state.status_message = format!("Opened {} (CSV skipped: {err})", file_name(path));
+                return Ok(());
+            }
+        }
+    }
     set_file_status(state, "Opened", path);
     Ok(())
 }
@@ -127,6 +149,7 @@ pub fn import_lbx_path(state: &mut AppState, path: &Path) -> Result<(), String> 
     state.document_session.reset(&state.document());
     state.file_baseline_pending = false;
     state.history = Default::default();
+    state.print_preview.reset();
     let name = file_name(path);
     if result.warnings.is_empty() {
         state.lbx_import_warnings = None;
@@ -157,6 +180,7 @@ pub fn new_document(state: &mut AppState) {
     state.select_canvas_target(None);
     state.selection.clear();
     crate::output_tools::reset(state);
+    state.print_preview.reset();
     state.document_session.reset(&state.document());
     state.file_baseline_pending = false;
     state.history = Default::default();

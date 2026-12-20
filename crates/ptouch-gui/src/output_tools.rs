@@ -441,7 +441,11 @@ mod tests {
             })
             .unwrap()
             .1;
-        let print = shapes.iter().find(|(text, _)| text == "Print").unwrap().1;
+        let print = shapes
+            .iter()
+            .find(|(text, _)| text == "Print…" || text == "Print")
+            .unwrap()
+            .1;
         frame(&mut state, click(end_value.center()));
         frame(&mut state, vec![]);
         frame(
@@ -460,8 +464,10 @@ mod tests {
         assert_eq!(state.output_range.end_mm, 5.0);
         let (action, _) = frame(&mut state, click(print.center()));
         assert_eq!(state.output_range.end_mm, 30.0);
-        assert!(matches!(action, Some(ToolbarAction::Print)));
+        assert!(matches!(action, Some(ToolbarAction::OpenPrintPreview)));
         execute_action(&mut state, action.unwrap());
+        assert!(state.print_preview.open);
+        execute_action(&mut state, ToolbarAction::Print);
         let crate::state::PrinterCommand::Print { raster_lines, .. } = rx.try_recv().unwrap()
         else {
             panic!("expected a cropped print command");

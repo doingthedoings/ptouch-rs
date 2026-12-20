@@ -3,7 +3,10 @@
 //! Linux Bluetooth operations run on the printer worker. Each operation owns its connection.
 
 use super::{PrintFailure, PrinterResponse, PrinterTarget};
-use ptouch_core::{BluetoothDevice, PrintOutcome, PrinterInfo, PrinterStatus, PtouchError};
+use ptouch_core::{
+    BluetoothDevice, CancellationToken, PrintOutcome, PrinterInfo, PrinterStatus, PtouchError,
+    protocol::JobOptions,
+};
 
 pub(super) fn paired_printers() -> Result<Vec<PrinterTarget>, String> {
     let printers = BluetoothDevice::paired_devices().map_err(|e| e.to_string())?;
@@ -68,12 +71,19 @@ pub(super) fn print(
     address: &str,
     lines: &[Vec<u8>],
     expected: Option<&PrinterStatus>,
+    opts: JobOptions,
+    cancellation: &CancellationToken,
 ) -> Result<PrintOutcome, PrintFailure> {
     let expected =
         expected.ok_or_else(|| PrintFailure::before_print("Refresh before printing."))?;
     let mut printer = open(address).map_err(PrintFailure::before_print)?;
+    printer.set_cancellation_token(cancellation.clone());
     printer.init().map_err(PrintFailure::before_print)?;
-    let result = match printer.print_raster_for_tape(lines, expected) {
+    let job_opts = JobOptions {
+        chain_print: false,
+        ..opts
+    };
+    let result = match printer.print_raster_job(lines, Some(expected), job_opts) {
         Ok(()) => Ok(PrintOutcome::Completed),
         Err(PtouchError::CompletionUnknown) => Ok(PrintOutcome::SubmittedUnconfirmed),
         Err(error) => Err(PrintFailure {
@@ -83,6 +93,47 @@ pub(super) fn print(
     };
     let _ = printer.close();
     result
+}
+
+/// Print multiple labels over one Bluetooth RFCOMM session, honoring the
+/// user-chosen `CutMode` and `trailing_margin_dots` per Brother E560BT §6.4.
+pub(super) fn print_batch(
+    address: &str,
+    rows: &[Vec<Vec<u8>>],
+    expected: Option<&PrinterStatus>,
+    opts: JobOptions,
+    cancellation: &CancellationToken,
+) -> Result<PrintOutcome, PrintFailure> {
+    if rows.is_empty() {
+        return Err(PrintFailure::before_print("Nothing to print."));
+    }
+    let expected =
+        expected.ok_or_else(|| PrintFailure::before_print("Refresh before printing."))?;
+    let mut printer = open(address).map_err(PrintFailure::before_print)?;
+    printer.set_cancellation_token(cancellation.clone());
+    printer.init().map_err(PrintFailure::before_print)?;
+    let last = rows.len() - 1;
+    let mut result: Result<(), PtouchError> = Ok(());
+    for (idx, lines) in rows.iter().enumerate() {
+        let row_opts = JobOptions {
+            chain_print: idx < last,
+            ..opts
+        };
+        result = printer.print_raster_job(lines, (idx == 0).then_some(expected), row_opts);
+        if result.is_err() {
+            break;
+        }
+    }
+    let outcome = match result {
+        Ok(()) => Ok(PrintOutcome::Completed),
+        Err(PtouchError::CompletionUnknown) => Ok(PrintOutcome::SubmittedUnconfirmed),
+        Err(error) => Err(PrintFailure {
+            message: error.to_string(),
+            needs_check: !printer.is_initialized(),
+        }),
+    };
+    let _ = printer.close();
+    outcome
 }
 
 #[cfg(test)]
@@ -125,7 +176,8 @@ mod tests {
             );
         }
         assert!(poll("bad address").is_err());
-        let failure = print("bad address", &[], None).unwrap_err();
+        let cancel = CancellationToken::default();
+        let failure = print("bad address", &[], None, JobOptions::default(), &cancel).unwrap_err();
         assert!(!failure.needs_check && failure.message.contains("Refresh"));
     }
 }

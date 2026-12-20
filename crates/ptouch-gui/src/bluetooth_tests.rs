@@ -58,6 +58,7 @@ fn bluetooth_preview_keeps_the_printers_geometry_through_layout_edits_and_histor
             renderer: TextRenderer::new(),
             resp_rx,
             smoke_frames: None,
+            shot_capture: None,
         };
         let mut frame = status(model, 0);
         frame[10] = mm;
@@ -159,6 +160,7 @@ fn gui_on_private_bus() {
         renderer: TextRenderer::new(),
         resp_rx,
         smoke_frames: None,
+        shot_capture: None,
     };
     let worker_ctx = ctx.clone();
     let worker =

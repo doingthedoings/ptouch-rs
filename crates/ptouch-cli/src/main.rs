@@ -2836,6 +2836,7 @@ mod tests {
                 half_cut,
                 special_tape,
                 quality,
+                ..Default::default()
             };
             let flags = match self.model {
                 TestModel::P710Bt => {

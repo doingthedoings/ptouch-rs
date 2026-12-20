@@ -3253,6 +3253,7 @@ name = "ptouch-gui"
 version = "0.19.1"
 dependencies = [
  "clap",
+ "csv",
  "eframe",
  "egui",
  "egui_extras",

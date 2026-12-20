@@ -26,6 +26,7 @@ mod panels;
 mod positioning;
 #[cfg(test)]
 mod positioning_tests;
+mod print_preview;
 mod printer_worker;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod query_process;
@@ -39,10 +40,11 @@ mod selection_canvas;
 mod selection_tests;
 mod startup;
 mod state;
+mod theme;
 mod widgets;
 mod window_state;
 
-#[derive(Clone, Copy, Parser)]
+#[derive(Clone, Parser)]
 #[command(
     name = "ptouch-gui",
     version,
@@ -61,6 +63,9 @@ struct LaunchArgs {
     /// Render three frames and exit without connecting to a printer (requires a display)
     #[arg(long)]
     smoke_test: bool,
+
+    /// Optional layout (.ptl or .lbx) file to open on startup
+    layout: Option<std::path::PathBuf>,
 }
 
 /// Decode the embedded application icon for the running window.
@@ -147,6 +152,7 @@ fn run_gui(
         offline,
         network,
         smoke_test,
+        layout,
     } = args;
 
     // `with_app_id` sets the Wayland app_id / X11 WM_CLASS so the desktop entry
@@ -179,7 +185,7 @@ fn run_gui(
                 ));
             }
             report.record("Initializing editor");
-            let app = app::PtouchApp::new(cc, smoke_test, offline, network);
+            let app = app::PtouchApp::new(cc, smoke_test, offline, network, layout);
             report.editor_ready();
             #[cfg(windows)]
             {

@@ -200,6 +200,18 @@ impl BluetoothDevice {
             .print_raster(lines, false, false, false, false, PrintQuality::Standard)
     }
 
+    /// Print one label using a full [`crate::protocol::JobOptions`] struct,
+    /// optionally validating against the previewed cassette status.
+    pub fn print_raster_job(
+        &mut self,
+        lines: &[Vec<u8>],
+        expected: Option<&PrinterStatus>,
+        opts: crate::protocol::JobOptions,
+    ) -> Result<()> {
+        self.check_raster(lines, expected)?;
+        self.session.print_raster_with_job_options(lines, opts)
+    }
+
     /// Print one label with explicit cut options on the tape used for a preview.
     ///
     /// Pass the status from [`Self::query_info`] on the first page so a

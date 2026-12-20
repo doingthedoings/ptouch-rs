@@ -525,24 +525,13 @@ impl<T: Transport> PrinterSession<T> {
     /// Returns [`PtouchError::NotInitialized`] if [`init`](Self::init) was
     /// not called, or [`PtouchError::UnsupportedQuality`] if a non-standard
     /// quality is requested on a device without quality modes.
-    pub fn print_raster(
+    /// Print one label using a complete [`protocol::JobOptions`] specification.
+    pub fn print_raster_with_job_options(
         &mut self,
         lines: &[Vec<u8>],
-        chain_print: bool,
-        precut: bool,
-        half_cut: bool,
-        special_tape: bool,
-        quality: protocol::PrintQuality,
+        opts: protocol::JobOptions,
     ) -> Result<()> {
-        self.print_raster_job(
-            lines,
-            chain_print,
-            precut,
-            half_cut,
-            special_tape,
-            quality,
-            self.profile.flags,
-        )
+        self.print_raster_job(lines, opts, self.profile.flags)
     }
 
     /// An explicit USB request applies only to this page. Keep the profile
@@ -554,11 +543,19 @@ impl<T: Transport> PrinterSession<T> {
         quality: protocol::PrintQuality,
     ) -> Result<()> {
         let flags = self.profile.flags | DeviceFlags::HAS_PRECUT;
-        self.print_raster_job(lines, chain_print, true, false, false, quality, flags)
+        self.print_raster_job(
+            lines,
+            protocol::JobOptions {
+                chain_print,
+                precut: true,
+                quality,
+                ..Default::default()
+            },
+            flags,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn print_raster_job(
+    pub fn print_raster(
         &mut self,
         lines: &[Vec<u8>],
         chain_print: bool,
@@ -566,6 +563,24 @@ impl<T: Transport> PrinterSession<T> {
         half_cut: bool,
         special_tape: bool,
         quality: protocol::PrintQuality,
+    ) -> Result<()> {
+        self.print_raster_with_job_options(
+            lines,
+            protocol::JobOptions {
+                chain_print,
+                precut,
+                half_cut,
+                special_tape,
+                quality,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn print_raster_job(
+        &mut self,
+        lines: &[Vec<u8>],
+        opts: protocol::JobOptions,
         job_flags: DeviceFlags,
     ) -> Result<()> {
         if !self.initialized {
@@ -593,7 +608,7 @@ impl<T: Transport> PrinterSession<T> {
             }
         }
 
-        if quality != protocol::PrintQuality::Standard
+        if opts.quality != protocol::PrintQuality::Standard
             && !self.profile.flags.contains(DeviceFlags::LEGACY_HIRES)
         {
             return Err(PtouchError::UnsupportedQuality(
@@ -603,14 +618,14 @@ impl<T: Transport> PrinterSession<T> {
 
         if self.profile.dialect == Dialect::P300Bt {
             let status = self.status.as_ref().ok_or(PtouchError::NotInitialized)?;
-            if (chain_print && !self.profile.supports_chain())
-                || (precut && !self.profile.supports_precut())
+            if (opts.chain_print && !self.profile.supports_chain())
+                || (opts.precut && !self.profile.supports_precut())
             {
                 return Err(PtouchError::UnsupportedOperation(
                     "PT-P300BT has a manual cutter and prints each label separately",
                 ));
             }
-            let job = p300bt::build_print_job(lines, status, chain_print)?;
+            let job = p300bt::build_print_job(lines, status, opts.chain_print)?;
             let started = Instant::now();
             let result = self
                 .send_job(job)
@@ -621,16 +636,12 @@ impl<T: Transport> PrinterSession<T> {
             return result;
         }
 
-        let opts = protocol::JobOptions {
+        let effective_opts = protocol::JobOptions {
             media_width: self
                 .prepared_width_mm
                 .or_else(|| self.status.as_ref().map(|s| s.media_width))
-                .unwrap_or(0),
-            chain_print,
-            precut,
-            half_cut,
-            special_tape,
-            quality,
+                .unwrap_or(opts.media_width),
+            ..opts
         };
 
         // Send one page at a time and wait for the printer's phase-change
@@ -642,16 +653,18 @@ impl<T: Transport> PrinterSession<T> {
         // until completion is confirmed") and overflows the printer's ~1.6 KB
         // Bluetooth receive buffer mid-batch, stalling the printer on
         // "Receiving...".
-        let job = protocol::build_print_page(lines, job_flags, &opts, self.next_page);
+        let job = protocol::build_print_page(lines, job_flags, &effective_opts, self.next_page);
+        let chained = job.last().is_some_and(|c| c == &[0x0C]);
         info!(
-            "Print job: model={}, tape={}mm, input_lines={}, length={:.2}mm, dpi={}, quality={:?}, chain={}, wire_bytes={}, final={:02x?}",
+            "Print job: model={}, tape={}mm, input_lines={}, length={:.2}mm, dpi={}, quality={:?}, cut={:?}, chain={}, wire_bytes={}, final={:02x?}",
             self.profile.name,
-            opts.media_width,
+            effective_opts.media_width,
             lines.len(),
             lines.len() as f64 * 25.4 / f64::from(self.profile.dpi),
             self.profile.dpi,
-            quality,
-            chain_print,
+            effective_opts.quality,
+            effective_opts.cut_mode,
+            chained,
             job.iter().map(Vec::len).sum::<usize>(),
             job.last().unwrap_or(&Vec::new())
         );
@@ -673,11 +686,10 @@ impl<T: Transport> PrinterSession<T> {
         if result.is_err() {
             self.initialized = false;
         } else {
-            self.next_page = chain_print;
+            self.next_page = chained;
         }
         result
     }
-
     /// Feed tape forward and cut.
     ///
     /// Prints a minimal blank strip (a few blank raster lines) then

@@ -340,6 +340,25 @@ impl PtouchDevice {
     pub fn prepare_print(&mut self, manual_width_mm: Option<u8>) -> Result<()> {
         self.session.prepare_print(manual_width_mm)
     }
+    /// Submit a job using full [`protocol::JobOptions`], preserving unconfirmed
+    /// E550W completion as an outcome.
+    pub fn print_raster_job_outcome(
+        &mut self,
+        lines: &[Vec<u8>],
+        opts: protocol::JobOptions,
+    ) -> Result<crate::PrintOutcome> {
+        self.session
+            .print_raster_with_job_options(lines, opts)
+            .map(|()| crate::PrintOutcome::Completed)
+            .or_else(|error| match error {
+                PtouchError::CompletionUnknown
+                    if self.session.flags().contains(crate::device::DeviceFlags::E550W_RASTER) =>
+                {
+                    Ok(crate::PrintOutcome::SubmittedUnconfirmed)
+                }
+                error => Err(error),
+            })
+    }
     /// Submit a job and distinguish physical completion from an unconfirmed send.
     pub fn print_raster_outcome(
         &mut self,

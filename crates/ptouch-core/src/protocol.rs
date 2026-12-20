@@ -302,6 +302,21 @@ pub fn rasterline_blank(max_px: u16) -> Vec<u8> {
     vec![0u8; (max_px as usize).div_ceil(8)]
 }
 
+/// Host-selected finishing / cutting mode for printers with `HOST_CUT_MODE`
+/// (such as PT-E560BT) or multi-label print jobs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CutMode {
+    /// Mode 1 (default): half-cut between labels, single full cut after the last label.
+    #[default]
+    HalfCutCoil,
+    /// Mode 2: full cut after every label.
+    FullCutEach,
+    /// Mode 3: continuous strip with no half-cuts between labels and one full cut at the end.
+    ContinuousStrip,
+    /// Special tape / no cutting: disables both half-cuts and full cuts (scissors required).
+    NoCut,
+}
+
 /// Options for building a print job command stream.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JobOptions {
@@ -311,13 +326,18 @@ pub struct JobOptions {
     pub chain_print: bool,
     /// Request the precut command (only sent if the device supports it).
     pub precut: bool,
-    /// Half-cut (perf) between labels instead of a full cut. Only acted on
+    /// Half-cut between labels instead of a full cut. Only acted on
     /// by devices using TZE page settings; ignored elsewhere. Unavailable on
     /// fabric iron-on, heat shrink and non-laminated tapes (Brother manual).
     pub half_cut: bool,
     /// Special tape mode: disables all cutting (ESC i K bit 4). Use for
     /// tapes that must be cut with scissors instead of the cutter.
     pub special_tape: bool,
+    /// Host cutting mode for `HOST_CUT_MODE` devices (PT-E560BT).
+    pub cut_mode: CutMode,
+    /// Optional trailing margin override in dots for `HOST_CUT_MODE` devices
+    /// (`None` uses the default `HOST_CUT_TRAILING_MARGIN_DOTS` = 24 dots ≈ 3.4 mm).
+    pub trailing_margin_dots: Option<u16>,
     /// Print quality (only acted on if the device supports it).
     pub quality: PrintQuality,
 }
@@ -381,6 +401,19 @@ pub(crate) fn build_print_page(
         job.push(cmd_advanced_mode(quality, false, true, true));
     }
 
+    let effective_cut_mode = if opts.special_tape {
+        CutMode::NoCut
+    } else {
+        opts.cut_mode
+    };
+    let effective_chain = if flags.contains(DeviceFlags::HOST_CUT_MODE)
+        && effective_cut_mode == CutMode::FullCutEach
+    {
+        false
+    } else {
+        opts.chain_print
+    };
+
     if flags.contains(DeviceFlags::USE_INFO_CMD) {
         let mut info = cmd_info(opts.media_width, line_count, flags);
         if tze_page {
@@ -389,12 +422,8 @@ pub(crate) fn build_print_page(
         // HOST_CUT_MODE multi-page batches: intermediate pages declare
         // n9=1 ("other pages") so ESC i K bit 3 ("no chain printing: feed
         // and cut after the LAST page") does not fire after every page.
-        // Only the final page keeps n9=2 ("last page"), producing exactly
-        // one end-of-page feed+cut that severs the finished coil from the
-        // machine. Hardware-verified 2026-12-19: with n9=2 on every page,
-        // each page was fed+fully-cut after printing even inside a single
-        // multi-page job stream (two separate [tab|label] pieces).
-        if flags.contains(DeviceFlags::HOST_CUT_MODE) && opts.chain_print {
+        // Only the final page (or FullCutEach pages) keeps n9=2 ("last page").
+        if flags.contains(DeviceFlags::HOST_CUT_MODE) && effective_chain {
             info[11] = 1;
         }
         job.push(info);
@@ -402,10 +431,11 @@ pub(crate) fn build_print_page(
 
     if is_d460bt {
         // HOST_CUT_MODE devices get the documented trailing margin so the
-        // cut line clears the text (Mike: ~3-4 mm for readability); legacy
+        // cut line clears the text (default 24 dots ≈ 3.4 mm); legacy
         // D460BT/D610BT keep the upstream 1-dot value untouched.
         let margin_dots = if flags.contains(DeviceFlags::HOST_CUT_MODE) {
-            HOST_CUT_TRAILING_MARGIN_DOTS
+            opts.trailing_margin_dots
+                .unwrap_or(HOST_CUT_TRAILING_MARGIN_DOTS)
         } else {
             1
         };
@@ -413,36 +443,30 @@ pub(crate) fn build_print_page(
     }
 
     if flags.contains(DeviceFlags::HOST_CUT_MODE) {
-        // Mode 1 (printer menu Cut Option 1 — Mike's target for batches):
-        // one leading tab, half-cut perforations between labels, a single
-        // full cut at the end so the finished coil separates from the
-        // machine. Mode bytes per page: ESC i A 0x01 (cut each label) +
-        // ESC i K 0x0C (half-cut on, bit3 gated by n9 — intermediate pages
-        // declare n9=1 "other pages" so bit3's feed+cut-after-last stays
-        // quiet). AUTO-CUT is the per-page cut trigger: intermediate pages
-        // send ESC i M 0x00 (off) so their 0C end-of-page processing cannot
-        // sever the strip (hardware-verified 2026-12-19: M40 on an
-        // intermediate page cut between labels even with n9=1), while the
-        // final page keeps ESC i M 0x40 + 1A — the verified end-of-page
-        // feed+cut that severs the coil. Special tape disables cutting
-        // entirely (ESC i K bit 4).
-        let m_byte = if !opts.special_tape && !opts.chain_print {
+        let no_cut = effective_cut_mode == CutMode::NoCut;
+        let half_cut = matches!(
+            effective_cut_mode,
+            CutMode::HalfCutCoil | CutMode::FullCutEach
+        );
+        let m_byte = if !no_cut && !effective_chain {
             0x40
         } else {
             0x00
         };
         job.push(vec![0x1b, 0x69, 0x4d, m_byte]);
-        if !opts.special_tape {
-            // ESC i A 01h: cut every label — with half-cut on (K bit2) the
-            // per-label boundaries perforate instead of severing.
-            job.push(vec![0x1b, 0x69, 0x41, 0x01]);
+        if !no_cut {
+            let a_byte = match effective_cut_mode {
+                CutMode::ContinuousStrip => 0x00,
+                _ => 0x01,
+            };
+            job.push(vec![0x1b, 0x69, 0x41, a_byte]);
         }
-        let k_default = ((quality == PrintQuality::HighRes) as u8) << 6
-            | (opts.special_tape as u8) << 4
+        let k_byte = ((quality == PrintQuality::HighRes) as u8) << 6
+            | (no_cut as u8) << 4
             | 1 << 3
-            | ((!opts.special_tape) as u8) << 2
+            | (half_cut as u8) << 2
             | ((quality == PrintQuality::Draft) as u8);
-        job.push(vec![0x1b, 0x69, 0x4b, k_default]);
+        job.push(vec![0x1b, 0x69, 0x4b, k_byte]);
     }
 
     if tze_page {
@@ -489,7 +513,7 @@ pub(crate) fn build_print_page(
             job.push(cmd_line_feed());
         }
     }
-    job.push(cmd_finalize(opts.chain_print, flags));
+    job.push(cmd_finalize(effective_chain, flags));
 
     job
 }
@@ -659,6 +683,59 @@ mod tests {
         );
         assert!(job.contains(&vec![0x1b, 0x69, 0x4d, 0x00])); // auto-cut OFF
         assert!(job.contains(&vec![0x1b, 0x69, 0x4b, 0x18])); // special-tape bits
+    }
+
+    #[test]
+    fn host_cut_mode_variants_emit_verified_cut_bytes() {
+        let flags = crate::device::find_device(0x04f9, 0x2203).unwrap().flags;
+
+        // Mode 2 (FullCutEach): even with chain_print=true, finalizes every page with 1A + M40 + n9=2.
+        let full_cut = build_print_job(
+            &[vec![0xff; 16]],
+            flags,
+            &JobOptions {
+                media_width: 24,
+                chain_print: true,
+                cut_mode: CutMode::FullCutEach,
+                trailing_margin_dots: Some(14),
+                ..Default::default()
+            },
+        );
+        assert!(full_cut.contains(&vec![0x1b, 0x69, 0x64, 14, 0, 0x4d, 0x00]));
+        assert!(full_cut.contains(&vec![0x1b, 0x69, 0x4d, 0x40]));
+        assert!(full_cut.contains(&vec![0x1b, 0x69, 0x41, 0x01]));
+        assert!(full_cut.contains(&vec![0x1b, 0x69, 0x4b, 0x0c]));
+        assert_eq!(*full_cut.last().unwrap(), [0x1a]);
+
+        // Mode 3 (ContinuousStrip): A=0x00, K=0x08 (half-cut OFF, cut-at-end ON).
+        let strip_mid = build_print_job(
+            &[vec![0xff; 16]],
+            flags,
+            &JobOptions {
+                media_width: 24,
+                chain_print: true,
+                cut_mode: CutMode::ContinuousStrip,
+                ..Default::default()
+            },
+        );
+        assert!(strip_mid.contains(&vec![0x1b, 0x69, 0x4d, 0x00]));
+        assert!(strip_mid.contains(&vec![0x1b, 0x69, 0x41, 0x00]));
+        assert!(strip_mid.contains(&vec![0x1b, 0x69, 0x4b, 0x08]));
+        assert_eq!(*strip_mid.last().unwrap(), [0x0c]);
+
+        // NoCut: M=0x00, K=0x18 (special tape), no ESC i A.
+        let no_cut = build_print_job(
+            &[vec![0xff; 16]],
+            flags,
+            &JobOptions {
+                media_width: 24,
+                cut_mode: CutMode::NoCut,
+                ..Default::default()
+            },
+        );
+        assert!(no_cut.contains(&vec![0x1b, 0x69, 0x4d, 0x00]));
+        assert!(no_cut.contains(&vec![0x1b, 0x69, 0x4b, 0x18]));
+        assert!(!no_cut.iter().any(|c| c.starts_with(&[0x1b, 0x69, 0x41])));
     }
 
     #[test]
@@ -847,6 +924,7 @@ mod tests {
             half_cut: false,
             special_tape: false,
             quality: PrintQuality::Standard,
+            ..Default::default()
         };
         let job = build_print_job(&lines, DeviceFlags::NONE, &opts);
         let expected: Vec<u8> = [
@@ -873,6 +951,7 @@ mod tests {
             half_cut: false,
             special_tape: false,
             quality: PrintQuality::Standard,
+            ..Default::default()
         };
         let job = build_print_job(&lines, flags, &opts);
         let expected: Vec<u8> = [
@@ -901,6 +980,7 @@ mod tests {
             half_cut: false,
             special_tape: false,
             quality: PrintQuality::Standard,
+            ..Default::default()
         };
         let job = build_print_job(&lines, flags, &opts);
         let m_pos = job.iter().position(|c| c == &vec![0x4D, 0x02]).unwrap();
@@ -917,6 +997,7 @@ mod tests {
             half_cut: false,
             special_tape: false,
             quality: PrintQuality::Standard,
+            ..Default::default()
         };
         let job = build_print_job(&lines, DeviceFlags::NONE, &opts);
         assert_eq!(job.last().unwrap(), &vec![0x0C]); // form feed, no cut
@@ -954,6 +1035,7 @@ mod tests {
             half_cut: false,
             special_tape: false,
             quality: PrintQuality::Standard,
+            ..Default::default()
         };
         let job = build_print_job(&lines, DeviceFlags::NONE, &opts);
         assert!(!flat(&job).windows(3).any(|w| w == [0x1B, 0x69, 0x4D]));
@@ -972,6 +1054,7 @@ mod tests {
             half_cut: false,
             special_tape: false,
             quality: PrintQuality::Standard,
+            ..Default::default()
         };
         let job = build_print_job(&lines, flags, &opts);
         let expected: Vec<u8> = [

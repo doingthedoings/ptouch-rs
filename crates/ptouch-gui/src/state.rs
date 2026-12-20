@@ -120,6 +120,15 @@ pub enum PrinterCommand {
         target: PrinterTarget,
         cancellation: ptouch_core::CancellationToken,
     },
+    /// Print multiple labels as one multi-page job over a single connection
+    /// (chained according to `options.cut_mode`).
+    PrintBatch {
+        raster_rows: Vec<Vec<Vec<u8>>>,
+        options: ptouch_core::protocol::JobOptions,
+        preview_status: Option<ptouch_core::PrinterStatus>,
+        target: PrinterTarget,
+        cancellation: ptouch_core::CancellationToken,
+    },
     /// Feed tape forward and cut.
     FeedAndCut {
         media_width: u8,
@@ -304,6 +313,8 @@ pub struct AppState {
     pub printer_quality_modes: bool,
     /// Selected print quality for the next print job.
     pub print_quality: PrintQuality,
+    /// Unified Print Preview & Cut/Copies confirmation dialog state.
+    pub print_preview: crate::print_preview::PrintPreviewState,
     /// Channel sender for commands to the printer worker thread.
     pub printer_cmd_tx: Option<mpsc::Sender<PrinterCommand>>,
 }
@@ -401,6 +412,7 @@ impl Default for AppState {
             printer_dpi: 180,
             printer_quality_modes: false,
             print_quality: PrintQuality::Standard,
+            print_preview: Default::default(),
             printer_cmd_tx: None,
         }
     }

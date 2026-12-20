@@ -39,6 +39,8 @@ pub fn printer_worker(
     let mut poll_enabled = true;
     let mut needs_check = false;
     discover_usb(&resp_tx, &ctx);
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    discover_bluetooth(&resp_tx, &ctx);
 
     loop {
         match cmd_rx.recv_timeout(POLL_INTERVAL) {
@@ -81,6 +83,27 @@ pub fn printer_worker(
                     &raster_lines,
                     options,
                     network_job,
+                    preview_status.as_ref(),
+                    &cancellation,
+                );
+            }
+            Ok(PrinterCommand::PrintBatch {
+                raster_rows,
+                options,
+                preview_status,
+                target,
+                cancellation,
+            }) => {
+                current_target = target;
+                if needs_check {
+                    send_needs_check(&current_target, &resp_tx, &ctx);
+                    continue;
+                }
+                (poll_enabled, needs_check) = do_print_batch(
+                    &current_target,
+                    (&resp_tx, &ctx),
+                    &raster_rows,
+                    options,
                     preview_status.as_ref(),
                     &cancellation,
                 );
@@ -364,7 +387,7 @@ fn do_print(
         }
         #[cfg(target_os = "linux")]
         PrinterTarget::Bluetooth { address, .. } => {
-            linux::print(address, raster_lines, preview_status)
+            linux::print(address, raster_lines, preview_status, opts, cancellation)
         }
         #[cfg(target_os = "macos")]
         PrinterTarget::Bluetooth { address, .. } => print_bluetooth(address, raster_lines)
@@ -394,6 +417,72 @@ fn do_print(
         ctx.request_repaint();
         return (false, false);
     }
+    (poll, check)
+}
+
+fn do_print_batch(
+    target: &PrinterTarget,
+    response: (&mpsc::Sender<PrinterEvent>, &egui::Context),
+    raster_rows: &[Vec<Vec<u8>>],
+    opts: JobOptions,
+    preview_status: Option<&ptouch_core::PrinterStatus>,
+    cancellation: &ptouch_core::CancellationToken,
+) -> (bool, bool) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = (preview_status, cancellation);
+    let (tx, ctx) = response;
+    let result = match target {
+        #[cfg(target_os = "linux")]
+        PrinterTarget::Bluetooth { address, .. } => {
+            linux::print_batch(address, raster_rows, preview_status, opts, cancellation)
+        }
+        PrinterTarget::Network(address) => {
+            let mut last = Ok(PrintOutcome::Completed);
+            let total = raster_rows.len();
+            for (idx, lines) in raster_rows.iter().enumerate() {
+                let is_last = idx + 1 == total;
+                let net_job = ptouch_core::network::NetworkJob {
+                    copies: 1,
+                    half_cut: opts.cut_mode == ptouch_core::protocol::CutMode::HalfCutCoil,
+                    chain: !is_last
+                        && opts.cut_mode != ptouch_core::protocol::CutMode::FullCutEach,
+                };
+                match network::print(address, lines, preview_status, net_job) {
+                    Ok(out) => last = Ok(out),
+                    Err(e) => {
+                        last = Err(e);
+                        break;
+                    }
+                }
+            }
+            last
+        }
+        other if other.is_usb() => {
+            run_usb_job(target, cancellation.clone(), opts.media_width, |dev| {
+                let total = raster_rows.len();
+                let mut last_outcome = PrintOutcome::Completed;
+                for (idx, lines) in raster_rows.iter().enumerate() {
+                    let is_last = idx + 1 == total;
+                    let page_opts = JobOptions {
+                        chain_print: !is_last
+                            && opts.cut_mode != ptouch_core::protocol::CutMode::FullCutEach,
+                        ..opts
+                    };
+                    last_outcome = dev.print_raster_job_outcome(lines, page_opts)?;
+                }
+                Ok(last_outcome)
+            })
+        }
+        _ => Err(PrintFailure::before_print(
+            "Multi-page Bluetooth batch printing is currently supported on Linux.",
+        )),
+    };
+    let (response, poll, check) = job_response(result, false);
+    let _ = tx.send(PrinterEvent {
+        target: Some(target.clone()),
+        response,
+    });
+    ctx.request_repaint();
     (poll, check)
 }
 
@@ -436,14 +525,7 @@ fn print_usb(
     cancellation: ptouch_core::CancellationToken,
 ) -> Result<PrintOutcome, PrintFailure> {
     run_usb_job(target, cancellation, opts.media_width, |dev| {
-        dev.print_raster_outcome(
-            raster_lines,
-            opts.chain_print,
-            opts.precut,
-            opts.half_cut,
-            opts.special_tape,
-            opts.quality,
-        )
+        dev.print_raster_job_outcome(raster_lines, opts)
     })
 }
 
