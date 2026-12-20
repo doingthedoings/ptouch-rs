@@ -132,6 +132,15 @@ impl<T: Transport> PrinterSession<T> {
         self.initialized
     }
 
+    /// True after sending a chained intermediate page on a `HOST_CUT_MODE`
+    /// printer (PT-E560BT). Per Brother's E560BT Raster Reference §6.4,
+    /// subsequent pages follow `Phase change: Waiting to receive` directly
+    /// without injecting an intermediate `ESC i S` status query.
+    #[cfg(any(test, feature = "bluetooth"))]
+    pub(crate) fn is_mid_chain(&self) -> bool {
+        self.next_page && self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
+    }
+
     /// Send raw bytes through the selected transport.
     pub fn send(&self, data: &[u8]) -> Result<()> {
         self.cancellation.check()?;
@@ -366,15 +375,18 @@ impl<T: Transport> PrinterSession<T> {
         Ok(())
     }
 
-    /// Submit a job while preserving unconfirmed E550W completion as an outcome.
+    /// Submit a job with explicit cut options while preserving unconfirmed
+    /// E550W completion as an outcome.
     pub fn print_raster_outcome(
         &mut self,
         lines: &[Vec<u8>],
         chain_print: bool,
         precut: bool,
+        half_cut: bool,
+        special_tape: bool,
         quality: protocol::PrintQuality,
     ) -> Result<PrintOutcome> {
-        self.print_raster(lines, chain_print, precut, quality)
+        self.print_raster(lines, chain_print, precut, half_cut, special_tape, quality)
             .map(|()| PrintOutcome::Completed)
             .or_else(|error| match error {
                 PtouchError::CompletionUnknown
@@ -497,15 +509,15 @@ impl<T: Transport> PrinterSession<T> {
         Ok(self.status.as_ref().unwrap())
     }
 
-    /// Print raster image data.
-    ///
-    /// `lines` is a slice of raster line buffers, each `ceil(max_px/8)` bytes
-    /// wide. The printer will print one raster line per entry.
+    /// Print one label with explicit cut options.
     ///
     /// # Arguments
     /// * `lines` - Raster image data, one byte-slice per line.
     /// * `chain_print` - If true, don't cut the tape (chain mode).
     /// * `precut` - If true AND device supports precut, send precut command.
+    /// * `half_cut` - If true, perf-cut between labels instead of a full cut
+    ///   (TZE page-settings devices only; ignored elsewhere).
+    /// * `special_tape` - If true, disable all cutting (scissors-required tapes).
     /// * `quality` - Print quality mode (device must support non-standard).
     ///
     /// # Errors
@@ -518,9 +530,19 @@ impl<T: Transport> PrinterSession<T> {
         lines: &[Vec<u8>],
         chain_print: bool,
         precut: bool,
+        half_cut: bool,
+        special_tape: bool,
         quality: protocol::PrintQuality,
     ) -> Result<()> {
-        self.print_raster_job(lines, chain_print, precut, quality, self.profile.flags)
+        self.print_raster_job(
+            lines,
+            chain_print,
+            precut,
+            half_cut,
+            special_tape,
+            quality,
+            self.profile.flags,
+        )
     }
 
     /// An explicit USB request applies only to this page. Keep the profile
@@ -532,14 +554,17 @@ impl<T: Transport> PrinterSession<T> {
         quality: protocol::PrintQuality,
     ) -> Result<()> {
         let flags = self.profile.flags | DeviceFlags::HAS_PRECUT;
-        self.print_raster_job(lines, chain_print, true, quality, flags)
+        self.print_raster_job(lines, chain_print, true, false, false, quality, flags)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn print_raster_job(
         &mut self,
         lines: &[Vec<u8>],
         chain_print: bool,
         precut: bool,
+        half_cut: bool,
+        special_tape: bool,
         quality: protocol::PrintQuality,
         job_flags: DeviceFlags,
     ) -> Result<()> {
@@ -603,18 +628,30 @@ impl<T: Transport> PrinterSession<T> {
                 .unwrap_or(0),
             chain_print,
             precut,
+            half_cut,
+            special_tape,
             quality,
         };
 
+        // Send one page at a time and wait for the printer's phase-change
+        // handshake (`Printing` -> `Printing completed` -> `Waiting to receive`)
+        // before transmitting the next page, per Brother's PT-E560BT Raster
+        // Command Reference §6.4 ("Buffered printing normal flow for
+        // USB/Bluetooth connection"). Concatenating multiple pages into a
+        // single write burst violates §1 step 3 ("No command can be sent ...
+        // until completion is confirmed") and overflows the printer's ~1.6 KB
+        // Bluetooth receive buffer mid-batch, stalling the printer on
+        // "Receiving...".
         let job = protocol::build_print_page(lines, job_flags, &opts, self.next_page);
         info!(
-            "Print job: model={}, tape={}mm, input_lines={}, length={:.2}mm, dpi={}, quality={:?}, wire_bytes={}, final={:02x?}",
+            "Print job: model={}, tape={}mm, input_lines={}, length={:.2}mm, dpi={}, quality={:?}, chain={}, wire_bytes={}, final={:02x?}",
             self.profile.name,
             opts.media_width,
             lines.len(),
             lines.len() as f64 * 25.4 / f64::from(self.profile.dpi),
             self.profile.dpi,
             quality,
+            chain_print,
             job.iter().map(Vec::len).sum::<usize>(),
             job.last().unwrap_or(&Vec::new())
         );
@@ -1248,6 +1285,8 @@ mod tests {
             &[vec![0; 16]],
             true,
             false,
+            false,
+            false,
             protocol::PrintQuality::Standard,
         );
         assert!(matches!(result, Err(PtouchError::CompletionUnknown)));
@@ -1255,6 +1294,8 @@ mod tests {
         assert!(matches!(
             session.print_raster(
                 &[vec![0; 16]],
+                false,
+                false,
                 false,
                 false,
                 protocol::PrintQuality::Standard
@@ -1553,6 +1594,8 @@ mod tests {
                         &[vec![0; 16]],
                         false,
                         false,
+                        false,
+                        false,
                         protocol::PrintQuality::Standard
                     ),
                     Err(PtouchError::StatusError(_))
@@ -1663,6 +1706,8 @@ mod tests {
                     &[vec![0xff; 16]],
                     chain,
                     true,
+                    false,
+                    false,
                     protocol::PrintQuality::Standard,
                 )
                 .unwrap();
@@ -1783,6 +1828,8 @@ mod tests {
                     &[vec![0xff; 16]],
                     false,
                     true,
+                    false,
+                    false,
                     protocol::PrintQuality::Standard,
                 )
                 .unwrap();
@@ -1814,6 +1861,8 @@ mod tests {
                 &[vec![0xff; 16]],
                 false,
                 true,
+                false,
+                false,
                 protocol::PrintQuality::Standard
             ),
             Err(PtouchError::CompletionUnknown)
@@ -1829,6 +1878,8 @@ mod tests {
                 &[vec![0xff; 16]],
                 false,
                 true,
+                false,
+                false,
                 protocol::PrintQuality::Standard
             ),
             Err(PtouchError::SendFailed(_))
@@ -1845,7 +1896,14 @@ mod tests {
             let writes = session.transport.writes.borrow().len();
             assert!(
                 session
-                    .print_raster(&lines, false, true, protocol::PrintQuality::Standard)
+                    .print_raster(
+                        &lines,
+                        false,
+                        true,
+                        false,
+                        false,
+                        protocol::PrintQuality::Standard
+                    )
                     .is_err()
             );
             assert_eq!(session.transport.writes.borrow().len(), writes);
@@ -1883,6 +1941,8 @@ mod tests {
                 &[vec![0xff; 16], vec![0; 16]],
                 false,
                 true,
+                false,
+                false,
                 protocol::PrintQuality::Standard,
             )
             .unwrap();
@@ -1967,6 +2027,8 @@ mod tests {
                     &[vec![0; 16], marked.clone()],
                     chain,
                     precut,
+                    false,
+                    false,
                     protocol::PrintQuality::Standard,
                 )
                 .unwrap();
@@ -1999,6 +2061,8 @@ mod tests {
                     &[vec![0; 16]],
                     chain,
                     precut,
+                    false,
+                    false,
                     protocol::PrintQuality::Standard
                 ),
                 Err(PtouchError::UnsupportedOperation(_))
@@ -2010,6 +2074,8 @@ mod tests {
         assert!(matches!(
             session.print_raster(
                 &[vec![0; 16]],
+                false,
+                false,
                 false,
                 false,
                 protocol::PrintQuality::Standard
@@ -2048,6 +2114,8 @@ mod tests {
                 &[vec![0; 16]],
                 false,
                 false,
+                false,
+                false,
                 protocol::PrintQuality::Standard
             ),
             Err(PtouchError::SendFailed(_))
@@ -2057,6 +2125,8 @@ mod tests {
         assert!(matches!(
             session.print_raster(
                 &[vec![0; 16]],
+                false,
+                false,
                 false,
                 false,
                 protocol::PrintQuality::Standard
@@ -2222,7 +2292,9 @@ mod tests {
                     .unwrap();
             } else {
                 // The editor still requests automatic cutting through the profile.
-                session.print_raster(&lines, false, true, quality).unwrap();
+                session
+                    .print_raster(&lines, false, true, false, false, quality)
+                    .unwrap();
             }
             let writes = session.transport.writes.borrow();
             let cuts = writes
@@ -2247,6 +2319,8 @@ mod tests {
         session.job_timeout = Duration::from_millis(5);
         let result = session.print_raster(
             &[vec![0; 16], vec![0x80; 16]],
+            false,
+            false,
             false,
             false,
             protocol::PrintQuality::Standard,
@@ -2282,6 +2356,8 @@ mod tests {
                 &[vec![0; 16]],
                 false,
                 false,
+                false,
+                false,
                 protocol::PrintQuality::Standard,
             )
             .unwrap();
@@ -2301,7 +2377,7 @@ mod tests {
             .borrow_mut()
             .extend([status_packet(6, 0).to_vec(), error.to_vec()]);
         assert!(matches!(
-            session.print_raster(&[vec![0; 16]], false, false, protocol::PrintQuality::Standard),
+            session.print_raster(&[vec![0; 16]],  false,  false, false, false,  protocol::PrintQuality::Standard),
             Err(PtouchError::StatusError(message)) if message == "Communication error"
         ));
         assert!(!session.is_initialized());
@@ -2359,6 +2435,8 @@ mod tests {
                     &[vec![0; 16]],
                     false,
                     false,
+                    false,
+                    false,
                     protocol::PrintQuality::Standard
                 ),
                 Err(PtouchError::StatusError(_))
@@ -2385,6 +2463,8 @@ mod tests {
             session
                 .print_raster(
                     &[vec![0; 16]],
+                    false,
+                    false,
                     false,
                     false,
                     protocol::PrintQuality::Standard,
@@ -2793,6 +2873,8 @@ mod tests {
                 &[vec![0; 16]],
                 false,
                 false,
+                false,
+                false,
                 protocol::PrintQuality::Standard,
             )
             .unwrap();
@@ -2827,5 +2909,84 @@ mod tests {
             assert_eq!(session.tape_width_px(), Some(64));
             assert!(session.is_initialized());
         }
+    }
+
+    #[test]
+    fn e560bt_host_cut_mode_multi_page_handshakes_between_pages() {
+        // Brother PT-E560BT Raster Reference §6.4: each page in a multi-page
+        // batch is transmitted individually and must wait for Printing ->
+        // Printing completed -> Waiting to receive before the next page starts.
+        let mut session = PrinterSession::new(
+            ScriptedTransport::new(),
+            ModelProfile::e560bt_bluetooth(),
+        );
+        let mut init_reply = [0u8; STATUS_PACKET_SIZE];
+        init_reply[..5].copy_from_slice(&[0x80, 0x20, 0x42, 0x30, 0x7f]);
+        init_reply[10] = 24; // 24 mm tape
+        init_reply[11] = 1; // Laminated
+        session.transport.status_reply.set(Some(init_reply));
+        session.init().unwrap();
+        session.transport.writes.borrow_mut().clear();
+
+        let phase_packet = |status_type: u8, phase_type: u8| {
+            let mut pkt = init_reply;
+            pkt[18] = status_type;
+            pkt[19] = phase_type;
+            pkt.to_vec()
+        };
+
+        // Page 1 (intermediate, chain_print = true): must send immediately,
+        // finalize with 0x0C, n9 = 1, M = 0x00, K = 0x0C, and wait for
+        // Waiting-to-receive before returning.
+        session.transport.reads.borrow_mut().extend([
+            phase_packet(6, 1), // Phase change: Printing
+            phase_packet(1, 0), // Printing completed
+            phase_packet(6, 0), // Phase change: Waiting to receive
+        ]);
+        session
+            .print_raster(
+                &[vec![0xFF; 16]],
+                true,
+                false,
+                false,
+                false,
+                protocol::PrintQuality::Standard,
+            )
+            .unwrap();
+        assert!(session.is_mid_chain());
+        let page1_sent: Vec<Vec<u8>> = session.transport.writes.borrow_mut().drain(..).collect();
+        assert_eq!(page1_sent.last().unwrap(), &vec![0x0C]);
+        assert!(page1_sent.iter().any(|c| c.starts_with(&[0x1B, 0x69, 0x7A]) && c[11] == 1));
+        assert!(page1_sent.contains(&vec![0x1B, 0x69, 0x4D, 0x00]));
+        assert!(page1_sent.contains(&vec![0x1B, 0x69, 0x41, 0x01]));
+        assert!(page1_sent.contains(&vec![0x1B, 0x69, 0x4B, 0x0C]));
+        // Page 1 must have consumed its full status handshake.
+        assert!(session.transport.reads.borrow().is_empty());
+
+        // Page 2 (final, chain_print = false): must finalize with 0x1A,
+        // n9 = 2, M = 0x40, K = 0x0C, and clear is_mid_chain().
+        session.transport.reads.borrow_mut().extend([
+            phase_packet(6, 1),
+            phase_packet(1, 0),
+            phase_packet(6, 0),
+        ]);
+        session
+            .print_raster(
+                &[vec![0xAA; 16]],
+                false,
+                false,
+                false,
+                false,
+                protocol::PrintQuality::Standard,
+            )
+            .unwrap();
+        assert!(!session.is_mid_chain());
+        let page2_sent: Vec<Vec<u8>> = session.transport.writes.borrow_mut().drain(..).collect();
+        assert_eq!(page2_sent.last().unwrap(), &vec![0x1A]);
+        assert!(page2_sent.iter().any(|c| c.starts_with(&[0x1B, 0x69, 0x7A]) && c[11] == 2));
+        assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x4D, 0x40]));
+        assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x41, 0x01]));
+        assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x4B, 0x0C]));
+        assert!(session.transport.reads.borrow().is_empty());
     }
 }

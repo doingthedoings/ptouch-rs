@@ -96,10 +96,23 @@ pub fn cmd_form_feed() -> Vec<u8> {
 
 /// Construct the finalize (end of print) command.
 ///
-/// In eject mode, sends 0x1A to eject and cut the tape.
-/// In chain mode, sends 0x0C (form feed), except for D460BT-type devices
-/// which always use 0x1A.
+/// HOST_CUT_MODE (E560BT) Mode 1 batch semantics: intermediate rows of a
+/// chained batch finalize with 0x0C ("print command" for pages other than
+/// the last — the page prints when the next one arrives, manual §6.4, and
+/// no end-of-page cut fires), while the last row finalizes with 0x1A whose
+/// end-of-page processing feeds and fully cuts, severing the finished coil
+/// from the machine. Single-label jobs are never chained, so they keep the
+/// verified 1A stream. Legacy D460BT chained pages send 0x0C (form feed);
+/// everything else uses 0x1A (eject + cut).
 pub fn cmd_finalize(chain_print: bool, flags: DeviceFlags) -> Vec<u8> {
+    // HOST_CUT_MODE (E560BT): 0C for intermediate chained rows, 1A for the
+    // last row / single labels. Earlier experiments (hardware-verified
+    // 2026-12-19) showed a 0C-finalized page prints when the next page
+    // arrives, and that an always-1A batch fires the end-of-page cut after
+    // every row (separately cut labels).
+    if flags.contains(DeviceFlags::HOST_CUT_MODE) {
+        return if chain_print { vec![0x0C] } else { vec![0x1A] };
+    }
     if chain_print && !flags.contains(DeviceFlags::D460BT_MAGIC) {
         vec![0x0C]
     } else {
@@ -197,14 +210,31 @@ pub fn cmd_advanced_mode(
     vec![0x1B, 0x69, 0x4B, flags]
 }
 
+/// Trailing margin in dots for HOST_CUT_MODE devices: the gap between the
+/// end of the print area and the cut line (manual §5 "ESC i d Specify
+/// margin amount"). Brother documents a 14-dot (2 mm @ 180 dpi) minimum
+/// (§2.3.3); the legacy upstream value of 1 dot yields zero trailing
+/// margin. 24 dots ≈ 3.4 mm — a readable gap after the text before the
+/// cutter engages.
+pub(crate) const HOST_CUT_TRAILING_MARGIN_DOTS: u16 = 24;
+
 /// Construct the D460BT magic initialization command.
 ///
 /// Sends ESC i d followed by 4 parameter bytes:
-///   n1/n2: margin value as LE u16 (0x0001 = minimal margin)
+///   n1/n2: margin amount in dots as LE u16 (gap between print-area end
+///          and cut line; 0x0001 = minimal margin, legacy upstream value)
 ///   n3: must be 0x4D or the print gets corrupted
 ///   n4: reserved (0x00)
-pub fn cmd_d460bt_magic() -> Vec<u8> {
-    vec![0x1B, 0x69, 0x64, 0x01, 0x00, 0x4D, 0x00]
+pub fn cmd_d460bt_magic(margin_dots: u16) -> Vec<u8> {
+    vec![
+        0x1B,
+        0x69,
+        0x64,
+        (margin_dots & 0xFF) as u8,
+        (margin_dots >> 8) as u8,
+        0x4D,
+        0x00,
+    ]
 }
 
 /// Construct the D460BT chain print command.
@@ -281,6 +311,13 @@ pub struct JobOptions {
     pub chain_print: bool,
     /// Request the precut command (only sent if the device supports it).
     pub precut: bool,
+    /// Half-cut (perf) between labels instead of a full cut. Only acted on
+    /// by devices using TZE page settings; ignored elsewhere. Unavailable on
+    /// fabric iron-on, heat shrink and non-laminated tapes (Brother manual).
+    pub half_cut: bool,
+    /// Special tape mode: disables all cutting (ESC i K bit 4). Use for
+    /// tapes that must be cut with scissors instead of the cutter.
+    pub special_tape: bool,
     /// Print quality (only acted on if the device supports it).
     pub quality: PrintQuality,
 }
@@ -349,11 +386,63 @@ pub(crate) fn build_print_page(
         if tze_page {
             info[11] = u8::from(next_page);
         }
+        // HOST_CUT_MODE multi-page batches: intermediate pages declare
+        // n9=1 ("other pages") so ESC i K bit 3 ("no chain printing: feed
+        // and cut after the LAST page") does not fire after every page.
+        // Only the final page keeps n9=2 ("last page"), producing exactly
+        // one end-of-page feed+cut that severs the finished coil from the
+        // machine. Hardware-verified 2026-12-19: with n9=2 on every page,
+        // each page was fed+fully-cut after printing even inside a single
+        // multi-page job stream (two separate [tab|label] pieces).
+        if flags.contains(DeviceFlags::HOST_CUT_MODE) && opts.chain_print {
+            info[11] = 1;
+        }
         job.push(info);
     }
 
     if is_d460bt {
-        job.push(cmd_d460bt_magic());
+        // HOST_CUT_MODE devices get the documented trailing margin so the
+        // cut line clears the text (Mike: ~3-4 mm for readability); legacy
+        // D460BT/D610BT keep the upstream 1-dot value untouched.
+        let margin_dots = if flags.contains(DeviceFlags::HOST_CUT_MODE) {
+            HOST_CUT_TRAILING_MARGIN_DOTS
+        } else {
+            1
+        };
+        job.push(cmd_d460bt_magic(margin_dots));
+    }
+
+    if flags.contains(DeviceFlags::HOST_CUT_MODE) {
+        // Mode 1 (printer menu Cut Option 1 — Mike's target for batches):
+        // one leading tab, half-cut perforations between labels, a single
+        // full cut at the end so the finished coil separates from the
+        // machine. Mode bytes per page: ESC i A 0x01 (cut each label) +
+        // ESC i K 0x0C (half-cut on, bit3 gated by n9 — intermediate pages
+        // declare n9=1 "other pages" so bit3's feed+cut-after-last stays
+        // quiet). AUTO-CUT is the per-page cut trigger: intermediate pages
+        // send ESC i M 0x00 (off) so their 0C end-of-page processing cannot
+        // sever the strip (hardware-verified 2026-12-19: M40 on an
+        // intermediate page cut between labels even with n9=1), while the
+        // final page keeps ESC i M 0x40 + 1A — the verified end-of-page
+        // feed+cut that severs the coil. Special tape disables cutting
+        // entirely (ESC i K bit 4).
+        let m_byte = if !opts.special_tape && !opts.chain_print {
+            0x40
+        } else {
+            0x00
+        };
+        job.push(vec![0x1b, 0x69, 0x4d, m_byte]);
+        if !opts.special_tape {
+            // ESC i A 01h: cut every label — with half-cut on (K bit2) the
+            // per-label boundaries perforate instead of severing.
+            job.push(vec![0x1b, 0x69, 0x41, 0x01]);
+        }
+        let k_default = ((quality == PrintQuality::HighRes) as u8) << 6
+            | (opts.special_tape as u8) << 4
+            | 1 << 3
+            | ((!opts.special_tape) as u8) << 2
+            | ((quality == PrintQuality::Draft) as u8);
+        job.push(vec![0x1b, 0x69, 0x4b, k_default]);
     }
 
     if tze_page {
@@ -363,16 +452,19 @@ pub(crate) fn build_print_page(
         }
         job.push(cmd_advanced_mode(
             PrintQuality::Standard,
-            false,
+            opts.special_tape,
             !opts.chain_print,
-            false,
+            opts.half_cut,
         ));
         job.push(vec![0x1b, 0x69, 0x64, 14, 0]); // 180 dpi minimum feed margin.
     } else if flags.contains(DeviceFlags::HAS_PRECUT) && opts.precut {
         job.push(cmd_precut(true));
     }
 
-    if is_d460bt && opts.chain_print {
+    if is_d460bt && opts.chain_print && !flags.contains(DeviceFlags::HOST_CUT_MODE) {
+        // HOST_CUT_MODE devices set chain state through ESC i K in the block
+        // above; this legacy command would re-send ESC i K 00 00 and clear
+        // the half-cut (perforation) bit.
         job.push(cmd_d460bt_chain());
     }
 
@@ -444,6 +536,152 @@ mod tests {
     }
 
     #[test]
+    fn tze_page_jobs_encode_half_cut_and_special_tape_bits() {
+        let flags = crate::device::find_device(0x04f9, 0x2060).unwrap().flags;
+        // ESC i K flags: bit 2 = half cut, bit 3 = cut at end, bit 4 = special tape.
+        // Standard quality contributes no extra bits; chain is off so cut-at-end is set.
+        for (half, special, expected) in [
+            (false, false, 0x08u8), // full cut after the label (default behavior)
+            (true, false, 0x0cu8),  // perf (half cut) instead of a full cut
+            (false, true, 0x18u8),  // special tape: firmware disables all cutting
+            (true, true, 0x1cu8),   // both bits set; special tape takes precedence
+        ] {
+            let job = build_print_job(
+                &[vec![0xff; 16]],
+                flags,
+                &JobOptions {
+                    media_width: 12,
+                    half_cut: half,
+                    special_tape: special,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(job[4], [0x1b, 0x69, 0x4b, expected]);
+        }
+    }
+
+    #[test]
+    fn host_cut_mode_sends_autocut_and_cut_at_end_before_raster() {
+        let flags = crate::device::find_device(0x04f9, 0x2203).unwrap().flags; // PT-E560BT
+        assert!(flags.contains(crate::device::DeviceFlags::HOST_CUT_MODE));
+        let job = build_print_job(
+            &[vec![0xff; 16], vec![0x00; 16]],
+            flags,
+            &JobOptions {
+                media_width: 24,
+                ..Default::default()
+            },
+        );
+        // Brother E560BT driver sequence: ESC i M 0x40 (auto-cut on),
+        // ESC i A 0x01 (cut each label), ESC i K 0x0C (half-cut + no chain)
+        // — after the D460BT magic and before the raster lines; the job
+        // still ends with eject+cut.
+        let magic = job
+            .iter()
+            .position(|c| *c == [0x1b, 0x69, 0x64, 0x18, 0x00, 0x4d, 0x00]);
+        let m = job.iter().position(|c| *c == [0x1b, 0x69, 0x4d, 0x40]);
+        let a = job.iter().position(|c| *c == [0x1b, 0x69, 0x41, 0x01]);
+        let k = job.iter().position(|c| *c == [0x1b, 0x69, 0x4b, 0x0c]);
+        assert!(magic.is_some(), "D460BT magic missing");
+        assert!(m.is_some(), "ESC i M 0x40 (auto-cut on) missing");
+        assert!(a.is_some(), "ESC i A 0x01 (cut each label) missing");
+        assert!(k.is_some(), "ESC i K 0x0C (half-cut, no chain) missing");
+        assert!(magic < m && m < a && a < k);
+        assert_eq!(*job.last().unwrap(), [0x1a]);
+        assert!(k < Some(job.len() - 1), "mode commands must precede raster/finalize");
+    }
+
+    #[test]
+    fn host_cut_mode_chain_rows_use_mode1_bytes_with_ff_finalize() {
+        // Mode 1 batches (printer menu Cut Option 1): every row sends
+        // Brother's driver default — ESC i M 0x40 (auto-cut on), ESC i A
+        // 0x01 (cut each label), ESC i K 0x0C (half-cut perforations +
+        // bit3=1 feed+cut after the last page). The batch shape comes from
+        // the finalize byte: intermediate rows end with 0C so no end-of-page
+        // cut fires (the page prints when the next one arrives, manual
+        // §6.4); only the last row (chain_print=false) ends with 1A, whose
+        // end-of-page processing feeds and fully cuts to sever the coil.
+        let flags = crate::device::find_device(0x04f9, 0x2203).unwrap().flags; // PT-E560BT
+        let opts = JobOptions {
+            media_width: 24,
+            chain_print: true,
+            ..Default::default()
+        };
+        let job = build_print_job(&vec![vec![0x01]], flags, &opts);
+        assert!(
+            job.contains(&vec![0x1b, 0x69, 0x4d, 0x00]),
+            "ESC i M 0x00 (auto-cut off) required on intermediate pages — \
+             M40 fires the per-page end-of-page cut (hardware-verified)"
+        );
+        assert!(
+            !job.contains(&vec![0x1b, 0x69, 0x4d, 0x40]),
+            "intermediate pages must not enable auto-cut"
+        );
+        assert!(
+            job.contains(&vec![0x1b, 0x69, 0x41, 0x01]),
+            "ESC i A 0x01 (cut each label) missing for chained rows"
+        );
+        assert!(
+            job.contains(&vec![0x1b, 0x69, 0x4b, 0x0c]),
+            "ESC i K 0x0C (half-cut + feed after page) missing"
+        );
+        assert!(
+            !job.contains(&vec![0x1b, 0x69, 0x4b, 0x00, 0x00]),
+            "legacy d460bt chain command would clear the half-cut bit"
+        );
+        let info = job
+            .iter()
+            .find(|c| c.len() > 11 && c[0] == 0x1b && c[1] == 0x69 && c[2] == 0x7a)
+            .expect("info command");
+        assert_eq!(
+            info[11], 1,
+            "intermediate pages declare n9=1 (other pages) so K bit3's \
+             feed+cut-after-last does not fire per page"
+        );
+        assert_eq!(
+            *job.last().unwrap(),
+            [0x0c],
+            "intermediate rows finalize with 0C so no end-of-page cut fires"
+        );
+    }
+
+    #[test]
+    fn host_cut_mode_special_tape_disables_autocut() {
+        let flags = crate::device::find_device(0x04f9, 0x2203).unwrap().flags;
+        let job = build_print_job(
+            &[vec![0xff; 16]],
+            flags,
+            &JobOptions {
+                media_width: 24,
+                special_tape: true,
+                ..Default::default()
+            },
+        );
+        assert!(job.contains(&vec![0x1b, 0x69, 0x4d, 0x00])); // auto-cut OFF
+        assert!(job.contains(&vec![0x1b, 0x69, 0x4b, 0x18])); // special-tape bits
+    }
+
+    #[test]
+    fn devices_without_host_cut_mode_send_no_cut_mode_commands() {
+        // Same D460BT base flags without HOST_CUT_MODE: the verified stream
+        // must stay byte-identical (no ESC i M / ESC i K added).
+        let flags = crate::device::DeviceFlags::P700_INIT
+            | crate::device::DeviceFlags::USE_INFO_CMD
+            | crate::device::DeviceFlags::D460BT_MAGIC;
+        let job = build_print_job(
+            &[vec![0xff; 16]],
+            flags,
+            &JobOptions {
+                media_width: 24,
+                ..Default::default()
+            },
+        );
+        assert!(!job.contains(&vec![0x1b, 0x69, 0x4d, 0x40]));
+        assert!(!job.contains(&vec![0x1b, 0x69, 0x41, 0x01]));
+        assert!(!job.contains(&vec![0x1b, 0x69, 0x4b, 0x0c]));
+    }
+
+    #[test]
     fn test_cmd_init() {
         let cmd = cmd_init();
         assert_eq!(cmd.len(), 102);
@@ -495,6 +733,23 @@ mod tests {
     fn test_cmd_finalize_chain_d460bt() {
         // D460BT always uses eject
         assert_eq!(cmd_finalize(true, DeviceFlags::D460BT_MAGIC), vec![0x1A]);
+    }
+
+    #[test]
+    fn test_cmd_finalize_chain_host_cut_mode() {
+        // E560BT Mode 1 batches: intermediate chained rows finalize with 0C
+        // (the page prints when the next one arrives, manual §6.4 — no
+        // end-of-page cut), the last row / single labels with 1A (end-of-
+        // page feed + full cut severs the coil). Legacy D460BT keeps
+        // upstream chaining: 0C for chained pages, 1A otherwise.
+        let flags = DeviceFlags::D460BT_MAGIC.union(DeviceFlags::HOST_CUT_MODE);
+        assert_eq!(cmd_finalize(true, flags), vec![0x0C]);
+        assert_eq!(cmd_finalize(false, flags), vec![0x1A]);
+        // Upstream behavior preserved elsewhere: chained pages on non-D460BT
+        // devices get the 0C form feed; D460BT devices always eject.
+        assert_eq!(cmd_finalize(true, DeviceFlags::NONE), vec![0x0C]);
+        assert_eq!(cmd_finalize(true, DeviceFlags::D460BT_MAGIC), vec![0x1A]);
+        assert_eq!(cmd_finalize(false, DeviceFlags::NONE), vec![0x1A]);
     }
 
     #[test]
@@ -552,8 +807,12 @@ mod tests {
     #[test]
     fn test_cmd_d460bt_magic() {
         assert_eq!(
-            cmd_d460bt_magic(),
+            cmd_d460bt_magic(1),
             vec![0x1B, 0x69, 0x64, 0x01, 0x00, 0x4D, 0x00]
+        );
+        assert_eq!(
+            cmd_d460bt_magic(HOST_CUT_TRAILING_MARGIN_DOTS),
+            vec![0x1B, 0x69, 0x64, 0x18, 0x00, 0x4D, 0x00]
         );
     }
 
@@ -585,6 +844,8 @@ mod tests {
             media_width: 12,
             chain_print: false,
             precut: false,
+            half_cut: false,
+            special_tape: false,
             quality: PrintQuality::Standard,
         };
         let job = build_print_job(&lines, DeviceFlags::NONE, &opts);
@@ -609,6 +870,8 @@ mod tests {
             media_width: 24,
             chain_print: false,
             precut: true,
+            half_cut: false,
+            special_tape: false,
             quality: PrintQuality::Standard,
         };
         let job = build_print_job(&lines, flags, &opts);
@@ -635,6 +898,8 @@ mod tests {
             media_width: 12,
             chain_print: false,
             precut: true,
+            half_cut: false,
+            special_tape: false,
             quality: PrintQuality::Standard,
         };
         let job = build_print_job(&lines, flags, &opts);
@@ -649,6 +914,8 @@ mod tests {
             media_width: 12,
             chain_print: true,
             precut: false,
+            half_cut: false,
+            special_tape: false,
             quality: PrintQuality::Standard,
         };
         let job = build_print_job(&lines, DeviceFlags::NONE, &opts);
@@ -684,6 +951,8 @@ mod tests {
             media_width: 12,
             chain_print: false,
             precut: true,
+            half_cut: false,
+            special_tape: false,
             quality: PrintQuality::Standard,
         };
         let job = build_print_job(&lines, DeviceFlags::NONE, &opts);
@@ -700,6 +969,8 @@ mod tests {
             media_width: 12,
             chain_print: true,
             precut: false,
+            half_cut: false,
+            special_tape: false,
             quality: PrintQuality::Standard,
         };
         let job = build_print_job(&lines, flags, &opts);
