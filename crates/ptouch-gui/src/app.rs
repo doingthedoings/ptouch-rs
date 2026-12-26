@@ -974,6 +974,96 @@ impl PtouchApp {
         };
     }
 
+    /// Render and submit one standalone Vernier scale calibration strip.
+    pub(crate) fn submit_vernier_calibration_print(
+        &mut self,
+        strip: ptouch_render::vernier::VernierStrip,
+        verify_current: bool,
+    ) {
+        if !self.state.printer_ready_for_output() {
+            return;
+        }
+        let Some(tx) = self.state.printer_cmd_tx.clone() else {
+            return;
+        };
+        let non_lam_hires = self.state.is_high_res_180x360()
+            && self
+                .state
+                .preview_status
+                .as_ref()
+                .is_some_and(|s| s.media_type != 0x01);
+        let quality = if non_lam_hires {
+            ptouch_core::protocol::PrintQuality::Standard
+        } else {
+            self.state.print_quality
+        };
+        let head_dpi = self.state.target_dpi();
+        let feed_dpi = if self.state.is_high_res_180x360() && !non_lam_hires {
+            360
+        } else {
+            head_dpi
+        };
+        let height_px = u32::from(self.state.tape_width_px.max(24));
+        let raw_bmp = ptouch_render::vernier::render_vernier_strip(strip, height_px, head_dpi, feed_dpi);
+        let final_bmp = if verify_current && self.state.calibration_enabled {
+            match ptouch_render::calibration::apply_calibration(
+                &raw_bmp,
+                feed_dpi,
+                Some(self.state.calibration.offset_mm),
+            ) {
+                Ok(bmp) => bmp,
+                Err(err) => {
+                    self.state.status_message = format!("Calibration error: {err}");
+                    return;
+                }
+            }
+        } else {
+            raw_bmp
+        };
+
+        let raster_lines =
+            ptouch_render::raster::bitmap_to_raster_lines(&final_bmp, self.state.printer_max_px);
+        let margin_dots = self.state.print_preview.margin.dots();
+        let cancellation = ptouch_core::CancellationToken::default();
+        self.state.cancellation = Some(cancellation.clone());
+        self.state.tape_change_notice = None;
+        let bluetooth = self.state.printer_target.is_bluetooth();
+        let options = ptouch_core::protocol::JobOptions {
+            media_width: self.state.tape_width_mm,
+            chain_print: false,
+            precut: !bluetooth,
+            half_cut: false,
+            special_tape: false,
+            cut_mode: ptouch_core::protocol::CutMode::FullCutEach,
+            trailing_margin_dots: Some(margin_dots),
+            quality,
+        };
+        let network_job = ptouch_core::network::NetworkJob {
+            copies: 1,
+            half_cut: false,
+            chain: false,
+        };
+        if tx
+            .send(PrinterCommand::Print {
+                raster_lines,
+                options,
+                network_job,
+                preview_status: self.state.preview_status.clone(),
+                target: self.state.printer_target.clone(),
+                cancellation,
+            })
+            .is_err()
+        {
+            self.state.cancellation = None;
+            self.state.printer_connected = false;
+            self.state.status_message =
+                "Printer connection is unavailable. Restart the program.".into();
+            return;
+        }
+        self.state.operation_in_progress = true;
+        self.state.status_message = format!("Printing {}…", strip.display_name());
+    }
+
     fn handle_print_preview(&mut self, ctx: &egui::Context) {
         if !self.state.print_preview.open {
             return;
@@ -1305,7 +1395,13 @@ impl PtouchApp {
         }
 
         panels::info::show(&ctx, &mut self.state.info_open);
-        crate::calibration_dialog::show_calibration_dialog(&ctx, &mut self.state);
+        if let Some(crate::calibration_dialog::CalibrationAction::PrintVernierStrip {
+            strip,
+            verify_current,
+        }) = crate::calibration_dialog::show_calibration_dialog(&ctx, &mut self.state)
+        {
+            self.submit_vernier_calibration_print(strip, verify_current);
+        }
         crate::symbols::show_symbol_picker(&ctx, &mut self.state);
         crate::font_preview::show_font_manager(&ctx, &mut self.state);
         self.handle_print_preview(&ctx);
