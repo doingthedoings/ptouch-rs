@@ -22,6 +22,8 @@ pub struct PtouchApp {
     renderer: TextRenderer,
     /// Receiver for responses from the printer worker thread.
     resp_rx: mpsc::Receiver<PrinterEvent>,
+    /// Live local Unix-socket IPC bridge for `ptouch-mcp` / external AI agents.
+    ipc_bridge: Option<crate::ipc::IpcBridge>,
     smoke_frames: Option<u8>,
     shot_capture: Option<(std::path::PathBuf, u8)>,
 }
@@ -33,6 +35,7 @@ impl PtouchApp {
             state,
             renderer: TextRenderer::new(),
             resp_rx,
+            ipc_bridge: None,
             smoke_frames: None,
             shot_capture: None,
         }
@@ -73,6 +76,11 @@ impl PtouchApp {
         let shot_capture = std::env::var_os("PTOUCH_GUI_SHOT")
             .filter(|v| !v.is_empty())
             .map(|v| (std::path::PathBuf::from(v), 0u8));
+        let ipc_bridge = if smoke_test {
+            None
+        } else {
+            crate::ipc::IpcBridge::start(cc.egui_ctx.clone())
+        };
         let mut app = Self {
             state: AppState {
                 saved_ip,
@@ -92,6 +100,7 @@ impl PtouchApp {
             },
             renderer: TextRenderer::new(),
             resp_rx,
+            ipc_bridge,
             smoke_frames: smoke_test.then_some(0),
             shot_capture,
         };
@@ -1064,6 +1073,24 @@ impl PtouchApp {
         self.state.status_message = format!("Printing {}…", strip.display_name());
     }
 
+    fn drain_ipc_requests(&mut self, ctx: &egui::Context) {
+        let pending: Vec<crate::ipc::PendingIpc> = match &self.ipc_bridge {
+            Some(bridge) => bridge.rx.try_iter().collect(),
+            None => return,
+        };
+        if pending.is_empty() {
+            return;
+        }
+        for item in pending {
+            let response = crate::ipc::handle_request(&mut self.state, item.request);
+            let _ = item.reply_tx.send(response);
+        }
+        if self.state.needs_rerender {
+            self.update_preview(ctx);
+        }
+        ctx.request_repaint();
+    }
+
     fn handle_print_preview(&mut self, ctx: &egui::Context) {
         if !self.state.print_preview.open {
             return;
@@ -1249,6 +1276,7 @@ impl PtouchApp {
             }
         }
         self.drain_printer_responses();
+        self.drain_ipc_requests(&ctx);
 
         // Top toolbar
         let toolbar_action = egui::Panel::top("toolbar")
@@ -1812,6 +1840,7 @@ mod tests {
                 state,
                 renderer: TextRenderer::new(),
                 resp_rx: rx,
+                ipc_bridge: None,
                 smoke_frames: None,
                 shot_capture: None,
             },

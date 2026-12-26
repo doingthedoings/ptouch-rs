@@ -23,6 +23,7 @@ mod file_workflow;
 mod font_preview;
 mod graphics;
 mod history;
+mod ipc;
 mod output_tools;
 mod panels;
 mod positioning;

@@ -3265,6 +3265,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "serde",
+ "serde_json",
  "tempfile",
  "toml",
  "wayland-backend",
@@ -3274,6 +3275,18 @@ dependencies = [
  "windows-sys 0.61.2",
  "winresource",
  "zbus",
+]
+
+[[package]]
+name = "ptouch-mcp"
+version = "0.19.1"
+dependencies = [
+ "base64",
+ "image",
+ "ptouch-core",
+ "ptouch-render",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
