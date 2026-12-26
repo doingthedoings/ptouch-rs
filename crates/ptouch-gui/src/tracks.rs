@@ -391,6 +391,87 @@ mod tests {
     }
 
     #[test]
+    fn custom_margins_and_double_height_span_round_trip_and_split_for_printing() {
+        use std::sync::mpsc;
+        use crate::app::PtouchApp;
+        use crate::state::AppState;
+
+        let mut state = AppState {
+            tape_width_mm: 24,
+            tape_width_px: 128,
+            ..Default::default()
+        };
+        state.add_text();
+        state.custom_margins = true;
+        state.equal_margins = false;
+        state.margin_left_mm = 4.0;
+        state.margin_right_mm = 7.0;
+        state.add_track();
+        state.add_text();
+
+        // Join track 0 + track 1 into one double-height 256-px label.
+        state.toggle_join_track(0);
+        assert!(state.tracks[0].joined_with_next);
+        assert!(state.is_track_absorbed_by_prev(1));
+        assert_eq!(state.active_tape_width_px(), 256);
+
+        // Print Preview should emit TWO strips: Top Half and Bottom Half, each 128 px tall.
+        let (_tx, rx) = mpsc::channel();
+        let mut app = PtouchApp::from_parts(state, rx);
+        app.refresh_print_preview_items();
+        assert_eq!(app.state.print_preview.editor_items.len(), 2);
+        assert!(app.state.print_preview.editor_items[0].summary.contains("Top Half"));
+        assert!(app.state.print_preview.editor_items[1].summary.contains("Bottom Half"));
+        let top_img = app.state.print_preview.editor_items[0]
+            .color_image
+            .as_ref()
+            .unwrap();
+        let bot_img = app.state.print_preview.editor_items[1]
+            .color_image
+            .as_ref()
+            .unwrap();
+        assert_eq!(top_img.size[1], 128);
+        assert_eq!(bot_img.size[1], 128);
+        assert_eq!(top_img.size[0], bot_img.size[0]);
+
+        // Round-trip through .ptl TOML preserves custom margins + joined flag.
+        app.state.sync_active_track_out();
+        let toml = serialize_project_toml(&app.state.document(), &app.state.tracks, 0).unwrap();
+        let loaded = parse_project_toml(&toml).unwrap();
+        assert!(loaded.tracks[0].custom_margins);
+        assert!(!loaded.tracks[0].equal_margins);
+        assert!((loaded.tracks[0].margin_left_mm - 4.0).abs() < 1e-6);
+        assert!((loaded.tracks[0].margin_right_mm - 7.0).abs() < 1e-6);
+        assert!(loaded.tracks[0].joined_with_next);
+
+        // Splitting returns to 128 px single height and separates bottom elements back to track 1.
+        app.state.toggle_join_track(0);
+        assert!(!app.state.tracks[0].joined_with_next);
+        assert_eq!(app.state.active_tape_width_px(), 128);
+    }
+
+    #[test]
+    fn clipboard_copy_paste_places_element_at_mouse_pointer_across_tracks() {
+        use crate::state::AppState;
+
+        let mut state = AppState::default();
+        state.add_text();
+        assert!(state.copy_selected_to_clipboard());
+        assert_eq!(state.clipboard_elements.len(), 1);
+
+        state.add_track();
+        assert_eq!(state.active_track, 1);
+        assert_eq!(state.elements.len(), 0);
+
+        // Hover pointer over track 1 at (15.0 mm, 4.0 mm) and paste.
+        state.last_canvas_pointer_mm = Some((1, 15.0, 4.0));
+        assert!(state.paste_from_clipboard_at_pointer());
+        assert_eq!(state.elements.len(), 1);
+        let pasted = state.elements[0].as_object().unwrap();
+        assert!((pasted.frame.x_mm - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn stacked_tracks_move_objects_manual_width_and_batch_print_all_labels() {
         use std::sync::mpsc;
         use crate::app::PtouchApp;

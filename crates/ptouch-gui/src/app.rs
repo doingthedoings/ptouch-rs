@@ -129,6 +129,9 @@ impl PtouchApp {
                 Some(app.state.font_name.as_str()),
             );
         }
+        if std::env::var_os("PTOUCH_GUI_OPEN_INFO").is_some() {
+            app.state.info_open = true;
+        }
         app
     }
 
@@ -1042,6 +1045,7 @@ impl PtouchApp {
 
         if self.state.network_dialog.is_none() {
             duplicate_shortcut(&ctx, &mut self.state);
+            clipboard_shortcuts(&ctx, &mut self.state);
             crate::selection_canvas::shortcuts(&ctx, &mut self.state);
         }
 
@@ -1280,6 +1284,35 @@ fn duplicate_shortcut(ctx: &egui::Context, state: &mut AppState) {
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::D))
     {
         state.duplicate_selected();
+    }
+}
+
+fn clipboard_shortcuts(ctx: &egui::Context, state: &mut AppState) {
+    if state.pending_file_action.is_some()
+        || ctx.text_edit_focused()
+        || egui::Popup::is_any_open(ctx)
+        || panels::repeat_tools::is_open(ctx)
+        || ctx.input(|input| input.pointer.any_down())
+    {
+        return;
+    }
+    let copied = ctx.input_mut(|input| {
+        input.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
+            || input.events.iter().any(|e| matches!(e, egui::Event::Copy))
+    });
+    if copied {
+        state.copy_selected_to_clipboard();
+        return;
+    }
+    let pasted = ctx.input_mut(|input| {
+        input.consume_key(egui::Modifiers::COMMAND, egui::Key::V)
+            || input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(_)))
+    });
+    if pasted && !state.clipboard_elements.is_empty() {
+        state.paste_from_clipboard_at_pointer();
     }
 }
 

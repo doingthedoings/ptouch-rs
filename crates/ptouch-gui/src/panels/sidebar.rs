@@ -652,9 +652,13 @@ fn show_mirror_section(ui: &mut egui::Ui, state: &mut AppState) {
 fn show_elements_section(ui: &mut egui::Ui, state: &mut AppState) {
     ui.heading("Elements");
     ui.horizontal(|ui| {
-        for (layers, label) in [(false, "Layout order"), (true, "Layers")] {
+        for (layers, label, tip) in [
+            (false, "Layout order", "Show elements in document order"),
+            (true, "Layers", "Show elements ordered by z-layer (front to back)"),
+        ] {
             if ui
                 .selectable_value(&mut state.layers_view, layers, label)
+                .on_hover_text(tip)
                 .clicked()
             {
                 crate::editor_navigation::set_focus(
@@ -924,6 +928,7 @@ fn show_element_actions(ui: &mut egui::Ui, state: &mut AppState) {
     ui.horizontal(|ui| {
         if ui
             .add_enabled(selected.is_some(), egui::Button::new("Duplicate"))
+            .on_hover_text("Duplicate the selected object (Ctrl+D)")
             .clicked()
             && let Some(index) = selected
         {

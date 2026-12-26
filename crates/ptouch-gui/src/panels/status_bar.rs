@@ -57,7 +57,7 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &mut AppState) {
     // Keep a separate, stable-height row so hover feedback never replaces an
     // error/save message or changes the canvas origin during an active drag.
     let hint = state.canvas_hint().unwrap_or_else(|| {
-        "Select an object. Use Adjust layout for positioning and spacing.".into()
+        "Select an object on the canvas to drag/resize, or press Ctrl+C / Ctrl+V to copy-paste at the mouse pointer.".into()
     });
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if ui
