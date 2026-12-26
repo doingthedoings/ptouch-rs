@@ -307,6 +307,7 @@ pub fn handle_request(state: &mut AppState, request: IpcRequest) -> IpcResponse 
                 .collect();
 
             let added_count = new_tracks.len();
+            state.document_version = state.document_version.max(loaded.document.version);
             if append && !state.tracks.is_empty() {
                 let first_added = state.tracks.len();
                 state.tracks.extend(new_tracks);

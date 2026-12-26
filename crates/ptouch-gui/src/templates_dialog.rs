@@ -754,6 +754,9 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
                     })
                     .collect();
                 let count = new_tracks.len();
+                state.document_version = state
+                    .document_version
+                    .max(ptouch_render::document::DOCUMENT_VERSION);
                 let should_replace = !state.templates_dialog.append_tracks
                     || (state.tracks.len() == 1 && state.tracks[0].elements.is_empty());
                 if should_replace {

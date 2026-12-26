@@ -2718,8 +2718,14 @@ impl AppState {
             return self.document();
         }
         let t = &self.tracks[idx];
+        let version = t
+            .elements
+            .iter()
+            .fold(self.document_version, |version, element| {
+                version.max(element.minimum_version())
+            });
         LabelDocument {
-            version: self.document_version,
+            version,
             tape_width_mm: self.tape_width_mm,
             dpi: self.design_dpi,
             font_name: self.font_name.clone(),
