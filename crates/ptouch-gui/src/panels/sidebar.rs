@@ -18,7 +18,7 @@ pub fn show_sidebar(ui: &mut egui::Ui, state: &mut AppState) {
         .show(ui, |ui| {
             show_element_actions(ui, state);
         });
-    let settings_height = (ui.available_height() * 0.4).clamp(80.0, 260.0);
+    let settings_height = (ui.available_height() * 0.65).clamp(180.0, 480.0);
     egui::CollapsingHeader::new("Printer and tape")
         .default_open(true)
         .show(ui, |ui| {
@@ -425,17 +425,30 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
     if state.printer_target.is_network() {
         ui.label("Select Print… for copies, half cut and chain printing.");
     } else if state.printer_target.is_bluetooth() {
-        if cfg!(target_os = "linux") {
-            ui.label("Automatic final cut");
-        } else {
-            ui.label("Manual cutter");
-        }
+        let cut_name = match state.print_preview.cut_mode {
+            ptouch_core::protocol::CutMode::FullCutEach => "Full cut each",
+            ptouch_core::protocol::CutMode::HalfCutCoil => "Half-cut strip",
+            ptouch_core::protocol::CutMode::ContinuousStrip => "Full cut at end",
+            ptouch_core::protocol::CutMode::NoCut => "Not cut at all",
+        };
+        ui.horizontal(|ui| {
+            ui.label(format!("Cut: {cut_name}"));
+            if ui
+                .small_button("Change…")
+                .on_hover_text("Open Print Preview to choose copies, cut mode (full cut, half-cut, or not cut at all), and feed margins")
+                .clicked()
+            {
+                state.print_preview.open = true;
+                state.print_preview.needs_refresh = true;
+            }
+        });
     } else {
         ui.horizontal(|ui| {
             let label = if state.auto_cut { "Auto cut" } else { "No cut" };
             ui.label(label);
             if ui
                 .add(crate::widgets::toggle(&mut state.auto_cut))
+                .on_hover_text("Cut tape automatically after printing; further cut modes are in Print Preview")
                 .changed()
             {
                 state.calibration_enabled = false;
@@ -466,7 +479,6 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
                 }
             });
     }
-    crate::output_tools::show_controls(ui, state);
     show_calibration(ui, state);
 }
 
@@ -1212,7 +1224,7 @@ mod tests {
         let mut options =
             context.run_ui(Default::default(), |ui| show_print_options(ui, &mut state));
         options.textures_delta.clear();
-        text_position(&options, "Automatic final cut");
+        text_position(&options, "Cut: ");
         click_printer(&context, &mut state, "Refresh");
         assert!(rx.try_recv().is_err());
         state.connecting = false;

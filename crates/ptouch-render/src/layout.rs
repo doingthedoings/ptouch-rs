@@ -206,6 +206,20 @@ pub fn render_document_with_width(
     renderer: &mut TextRenderer,
     manual_width_mm: Option<f64>,
 ) -> Result<RenderedLabel> {
+    render_document_with_margins(doc, tape_width_px, target_dpi, renderer, manual_width_mm, 0.0, 0.0)
+}
+
+/// Render a document with optional manual label width and custom left/right
+/// margins (in millimeters).
+pub fn render_document_with_margins(
+    doc: &LabelDocument,
+    tape_width_px: u32,
+    target_dpi: u16,
+    renderer: &mut TextRenderer,
+    manual_width_mm: Option<f64>,
+    margin_left_mm: f64,
+    margin_right_mm: f64,
+) -> Result<RenderedLabel> {
     for object in doc.elements.iter().filter_map(LabelElement::as_object) {
         object.validate_features(doc.version)?;
     }
@@ -491,13 +505,24 @@ pub fn render_document_with_width(
         segments.push((index, segment, left, top));
         bounds.push(rect);
     }
+    let left_margin_px = if margin_left_mm.is_finite() && margin_left_mm > 0.0 {
+        (margin_left_mm * ppm).round() as u32
+    } else {
+        0
+    };
+    let right_margin_px = if margin_right_mm.is_finite() && margin_right_mm > 0.0 {
+        (margin_right_mm * ppm).round() as u32
+    } else {
+        0
+    };
     let manual_width_px = manual_width_mm
         .filter(|w| w.is_finite() && *w > 0.0)
         .map(|w| (w * ppm).round().max(1.0) as u32);
     if bounds.is_empty() {
         if let Some(width_px) = manual_width_px {
-            check_size(width_px, tape_width_px)?;
-            let bitmap = LabelBitmap::new(width_px, tape_width_px);
+            let final_w = width_px.max(left_margin_px.saturating_add(right_margin_px).max(1));
+            check_size(final_w, tape_width_px)?;
+            let bitmap = LabelBitmap::new(final_w, tape_width_px);
             return Ok(RenderedLabel {
                 bitmap: Some(bitmap),
                 bounds,
@@ -512,8 +537,24 @@ pub fn render_document_with_width(
             diagnostics,
         });
     }
+    if left_margin_px > 0 {
+        for (_, _, left, _) in &mut segments {
+            *left = left.saturating_add(i64::from(left_margin_px));
+        }
+        for rect in &mut bounds {
+            rect.x = rect.x.saturating_add(left_margin_px);
+        }
+        for geometry in &mut content_bounds {
+            for point in &mut geometry.corners {
+                point[0] += left_margin_px as f32;
+            }
+        }
+    }
+    total_width = total_width
+        .saturating_add(left_margin_px)
+        .saturating_add(right_margin_px);
     if let Some(width_px) = manual_width_px {
-        total_width = width_px;
+        total_width = width_px.max(left_margin_px.saturating_add(right_margin_px).max(1));
     }
     check_size(total_width, tape_width_px)?;
     let mut bitmap = LabelBitmap::new(total_width, tape_width_px);

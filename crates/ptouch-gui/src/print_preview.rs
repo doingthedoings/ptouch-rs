@@ -205,19 +205,71 @@ pub fn render_preview_item_with_width(
     track_index: Option<usize>,
     manual_width_mm: Option<f64>,
 ) -> Result<PreviewJobItem, String> {
-    let rendered =
-        document::render_document_with_width(doc, width_px, dpi, renderer, manual_width_mm)
-            .map_err(|e| format!("Label {index} failed to render: {e}"))?;
+    render_preview_item_with_margins(
+        index,
+        summary,
+        doc,
+        width_px,
+        dpi,
+        renderer,
+        values,
+        track_index,
+        manual_width_mm,
+        (0.0, 0.0),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_preview_item_with_margins(
+    index: usize,
+    summary: String,
+    doc: &LabelDocument,
+    width_px: u32,
+    dpi: u16,
+    renderer: &mut TextRenderer,
+    values: Option<BTreeMap<String, String>>,
+    track_index: Option<usize>,
+    manual_width_mm: Option<f64>,
+    margins_mm: (f64, f64),
+) -> Result<PreviewJobItem, String> {
+    let rendered = document::render_document_with_margins(
+        doc,
+        width_px,
+        dpi,
+        renderer,
+        manual_width_mm,
+        margins_mm.0,
+        margins_mm.1,
+    )
+    .map_err(|e| format!("Label {index} failed to render: {e}"))?;
     let bitmap = rendered
         .bitmap
         .ok_or_else(|| format!("Label {index} has no printable content"))?;
+    Ok(preview_item_from_bitmap(
+        index,
+        summary,
+        &bitmap,
+        dpi,
+        values,
+        track_index,
+    ))
+}
+
+pub fn preview_item_from_bitmap(
+    index: usize,
+    summary: String,
+    bitmap: &ptouch_render::bitmap::LabelBitmap,
+    dpi: u16,
+    values: Option<BTreeMap<String, String>>,
+    track_index: Option<usize>,
+) -> PreviewJobItem {
     let length_mm = bitmap.width() as f32 / dpi as f32 * 25.4;
     let rgba = bitmap.to_rgba_image();
     let color_image = egui::ColorImage::from_rgba_unmultiplied(
         [rgba.width() as usize, rgba.height() as usize],
         &rgba.into_raw(),
     );
-    Ok(PreviewJobItem {
+    PreviewJobItem {
         index,
         summary,
         values,
@@ -225,7 +277,7 @@ pub fn render_preview_item_with_width(
         length_mm,
         color_image: Some(color_image),
         texture: None,
-    })
+    }
 }
 
 /// Read a CSV, validate placeholders against `doc`, and render every row offline.

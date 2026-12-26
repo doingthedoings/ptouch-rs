@@ -1411,44 +1411,8 @@ fn show_content_box(
     }
     let minimum = 25.4 / f64::from(state.target_dpi());
     let old = dimensions.clone();
-    if free {
-        let attached = object.scene.as_ref().is_some_and(|s| s.anchor.is_some());
-        ui.add_enabled_ui(!attached, |ui| {
-            ui.horizontal(|ui| {
-                for (label, position, offset, flipped) in [
-                    (
-                        "X",
-                        object.frame.x_mm,
-                        &mut dimensions.offset_x_mm,
-                        object.flip_h,
-                    ),
-                    (
-                        "Y",
-                        object.frame.y_mm,
-                        &mut dimensions.offset_y_mm,
-                        object.flip_v,
-                    ),
-                ] {
-                    ui.label(label);
-                    let mut value = position;
-                    if ui
-                        .add(
-                            crate::widgets::decimal_drag(&mut value)
-                                .range(0.0..=10_000.0)
-                                .speed(0.1)
-                                .suffix(" mm"),
-                        )
-                        .changed()
-                    {
-                        *offset += (value - position) * if flipped { -1.0 } else { 1.0 };
-                        changed = true;
-                    }
-                }
-            });
-        });
-        if attached {
-            ui.small("Move on the canvas or edit Attachment offsets.");
-        }
+    if free && object.scene.as_ref().is_some_and(|s| s.anchor.is_some()) {
+        ui.small("Move on the canvas or edit Attachment offsets.");
     }
     ui.add_enabled_ui(!auto_fit, |ui| {
         egui::Grid::new("object_content_dimensions")
@@ -1473,12 +1437,7 @@ fn show_content_box(
                         &mut dimensions.height_mm,
                         minimum,
                     ),
-                    ("Offset X", &mut dimensions.offset_x_mm, -10_000.0),
-                    ("Offset Y", &mut dimensions.offset_y_mm, -10_000.0),
                 ] {
-                    if free && label.starts_with("Offset") {
-                        continue;
-                    }
                     ui.label(label);
                     let response = ui.add(
                         crate::widgets::decimal_drag(value)
@@ -1601,22 +1560,10 @@ fn show_object_properties(
         .as_ref()
         .is_some_and(|scene| scene.anchor.is_some());
     let layout = state.canvas_edit_target == CanvasEditTarget::Slot;
-    if !attached
-        && ui
-            .button(if layout {
-                "Done adjusting layout"
-            } else {
-                "Adjust layout…"
-            })
-            .clicked()
-    {
+    if !attached && layout && ui.button("Done adjusting layout").clicked() {
         state.select_canvas_target(state.selected_element.map(|element| CanvasTarget {
             element,
-            edit: if layout {
-                CanvasEditTarget::Content
-            } else {
-                CanvasEditTarget::Slot
-            },
+            edit: CanvasEditTarget::Content,
         }));
     }
     let mut changed = match state.canvas_edit_target {

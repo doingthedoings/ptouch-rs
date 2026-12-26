@@ -157,12 +157,16 @@ impl PtouchApp {
             return;
         }
 
-        let result = match ptouch_render::document::render_document_with_width(
+        let (margin_l, margin_r) = self.state.effective_margins_mm();
+        let tape_px = self.state.active_tape_width_px();
+        let result = match ptouch_render::document::render_document_with_margins(
             &self.state.document(),
-            self.state.tape_width_px,
+            tape_px,
             self.state.target_dpi(),
             &mut self.renderer,
             self.state.manual_width_mm,
+            margin_l,
+            margin_r,
         ) {
             Ok(result) => {
                 if self.state.status_message.starts_with("Render error:") {
@@ -221,7 +225,6 @@ impl PtouchApp {
     pub fn update_inactive_tracks(&mut self, ctx: &egui::Context) {
         self.state.ensure_tracks_nonempty();
         let active = self.state.active_track;
-        let width_px = self.state.tape_width_px;
         let dpi = self.state.target_dpi();
         let max_side = ctx.input(|i| i.max_texture_side);
         let count = self.state.tracks.len();
@@ -231,6 +234,8 @@ impl PtouchApp {
             }
             self.state.tracks[idx].needs_rerender = false;
             let manual_w = self.state.tracks[idx].manual_width_mm;
+            let (margin_l, margin_r) = self.state.tracks[idx].effective_margins_mm();
+            let track_px = self.state.track_tape_width_px(idx);
             if self.state.tracks[idx].elements.is_empty() && manual_w.is_none() {
                 self.state.tracks[idx].preview_bitmap = None;
                 self.state.tracks[idx].preview_texture = None;
@@ -245,12 +250,14 @@ impl PtouchApp {
                 .and_then(|_| ptouch_render::object_layout::resolve(&mut doc, &mut self.renderer))
                 .and_then(|_| ptouch_render::scene::resolve(&mut doc));
             self.state.tracks[idx].elements = doc.elements.clone();
-            match ptouch_render::document::render_document_with_width(
+            match ptouch_render::document::render_document_with_margins(
                 &doc,
-                width_px,
+                track_px,
                 dpi,
                 &mut self.renderer,
                 manual_w,
+                margin_l,
+                margin_r,
             ) {
                 Ok(rendered) => {
                     self.state.tracks[idx].preview_bounds = rendered.bounds;
@@ -488,85 +495,157 @@ impl PtouchApp {
     }
 
     /// Rebuild `editor_items` in Print Preview from all non-empty editor tracks.
+    /// Joined double-height tracks automatically split into Top Half and Bottom Half strips.
     pub(crate) fn refresh_print_preview_items(&mut self) {
         self.state.sync_active_track_out();
         self.state.print_preview.needs_refresh = false;
         self.state.print_preview.editor_items.clear();
 
         let count = self.state.tracks.len();
+        let dpi = self.state.target_dpi();
+        let single_px = self.state.tape_width_px;
         let mut display_idx = 0usize;
         for idx in 0..count {
+            if self.state.is_track_absorbed_by_prev(idx) {
+                continue;
+            }
             let doc = self.state.track_document(idx);
             let manual_w = self.state.tracks[idx].manual_width_mm;
+            let margins = self.state.tracks[idx].effective_margins_mm();
+            let joined = self.state.tracks[idx].joined_with_next && idx + 1 < count;
             if doc.elements.is_empty() && manual_w.is_none() {
                 continue;
             }
-            display_idx += 1;
-            let summary = self.state.tracks[idx].name.clone();
-            match crate::print_preview::render_preview_item_with_width(
-                display_idx,
-                summary,
-                &doc,
-                self.state.tape_width_px,
-                self.state.target_dpi(),
-                &mut self.renderer,
-                None,
-                Some(idx),
-                manual_w,
-            ) {
-                Ok(item) => self.state.print_preview.editor_items.push(item),
-                Err(err) => {
-                    self.state.status_message = err;
+            let base_name = self.state.tracks[idx].name.clone();
+            if joined {
+                match ptouch_render::document::render_document_with_margins(
+                    &doc,
+                    single_px.saturating_mul(2),
+                    dpi,
+                    &mut self.renderer,
+                    manual_w,
+                    margins.0,
+                    margins.1,
+                ) {
+                    Ok(rendered) => {
+                        if let Some(full) = rendered.bitmap {
+                            let (top_bm, bot_bm) = split_double_height_bitmap(&full, single_px);
+                            display_idx += 1;
+                            self.state.print_preview.editor_items.push(
+                                crate::print_preview::preview_item_from_bitmap(
+                                    display_idx,
+                                    format!("{base_name} (Top Half — trim bottom edge)"),
+                                    &top_bm,
+                                    dpi,
+                                    None,
+                                    Some(idx),
+                                ),
+                            );
+                            display_idx += 1;
+                            self.state.print_preview.editor_items.push(
+                                crate::print_preview::preview_item_from_bitmap(
+                                    display_idx,
+                                    format!("{base_name} (Bottom Half — trim top edge)"),
+                                    &bot_bm,
+                                    dpi,
+                                    None,
+                                    Some(idx),
+                                ),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.state.status_message = err.to_string();
+                    }
+                }
+            } else {
+                display_idx += 1;
+                match crate::print_preview::render_preview_item_with_margins(
+                    display_idx,
+                    base_name,
+                    &doc,
+                    single_px,
+                    dpi,
+                    &mut self.renderer,
+                    None,
+                    Some(idx),
+                    manual_w,
+                    margins,
+                ) {
+                    Ok(item) => self.state.print_preview.editor_items.push(item),
+                    Err(err) => {
+                        self.state.status_message = err;
+                    }
                 }
             }
         }
     }
 
-    /// Render a `LabelDocument` with calibration (and optional output range for
-    /// single-label editor prints) into printer raster lines.
-    fn render_doc_for_print(
+    /// Render a `LabelDocument` (returning 1 strip, or 2 strips when `joined`
+    /// is true) with calibration into printer raster lines.
+    fn render_doc_strips_for_print(
         &mut self,
         doc: &ptouch_render::document::LabelDocument,
         apply_range: bool,
         manual_width_mm: Option<f64>,
-    ) -> Result<Vec<Vec<u8>>, String> {
+        margins_mm: (f64, f64),
+        joined: bool,
+    ) -> Result<Vec<Vec<Vec<u8>>>, String> {
         let dpi = self.state.target_dpi();
-        let rendered = ptouch_render::document::render_document_with_width(
+        let single_px = self.state.tape_width_px;
+        let render_px = if joined {
+            single_px.saturating_mul(2)
+        } else {
+            single_px
+        };
+        let rendered = ptouch_render::document::render_document_with_margins(
             doc,
-            self.state.tape_width_px,
+            render_px,
             dpi,
             &mut self.renderer,
             manual_width_mm,
+            margins_mm.0,
+            margins_mm.1,
         )
         .map_err(|e| e.to_string())?;
         let bitmap = rendered
             .bitmap
             .ok_or_else(|| "The label has no printable pixels.".to_string())?;
-        let cropped = if apply_range {
-            let range = self
-                .state
-                .output_range
-                .range()
-                .map_err(|e| e.to_string())?;
-            ptouch_render::output_range::apply_output_range(&bitmap, dpi, range)
+        let strips = if joined {
+            let (top, bot) = split_double_height_bitmap(&bitmap, single_px);
+            vec![top, bot]
+        } else {
+            vec![bitmap]
+        };
+        let mut out = Vec::with_capacity(strips.len());
+        for strip in strips {
+            let cropped = if apply_range && !joined {
+                let range = self
+                    .state
+                    .output_range
+                    .range()
+                    .map_err(|e| e.to_string())?;
+                ptouch_render::output_range::apply_output_range(&strip, dpi, range)
+                    .map_err(|e| e.to_string())?
+            } else {
+                std::borrow::Cow::Borrowed(&strip)
+            };
+            let calibrated = if self.state.calibration_enabled {
+                ptouch_render::calibration::apply_calibration(
+                    &cropped,
+                    dpi,
+                    Some(self.state.calibration.offset_mm),
+                )
                 .map_err(|e| e.to_string())?
-        } else {
-            std::borrow::Cow::Borrowed(&bitmap)
-        };
-        let calibrated = if self.state.calibration_enabled {
-            ptouch_render::calibration::apply_calibration(
-                &cropped,
-                dpi,
-                Some(self.state.calibration.offset_mm),
-            )
-            .map_err(|e| e.to_string())?
-        } else {
-            cropped.into_owned()
-        };
-        Ok(ptouch_render::raster::bitmap_to_raster_lines(
-            &calibrated,
-            self.state.printer_max_px,
-        ))
+            } else {
+                cropped.into_owned()
+            };
+            out.push(ptouch_render::raster::bitmap_to_raster_lines(
+                &calibrated,
+                self.state.printer_max_px,
+            ));
+        }
+        Ok(out)
     }
 
     /// Submit either all previewed items (× `copies`) or a single item (× 1)
@@ -589,14 +668,16 @@ impl PtouchApp {
         let base_doc = self.state.document();
         let is_csv = self.state.print_preview.csv_batch.is_some();
 
-        // Collect (doc, apply_range, manual_width_mm) for each selected item.
         self.state.sync_active_track_out();
-        let mut docs: Vec<(ptouch_render::document::LabelDocument, bool, Option<f64>)> = Vec::new();
+        let mut raster_rows: Vec<Vec<Vec<u8>>> = Vec::new();
         if let Some(csv) = &self.state.print_preview.csv_batch {
             let indices: Vec<usize> = match single_index {
                 Some(idx) => vec![idx],
                 None => (0..csv.rows.len()).collect(),
             };
+            let margins = self.state.effective_margins_mm();
+            let manual_w = self.state.manual_width_mm;
+            let mut row_docs = Vec::new();
             for idx in indices {
                 let Some(row) = csv.rows.get(idx) else {
                     continue;
@@ -605,57 +686,71 @@ impl PtouchApp {
                 if let Some(values) = &row.values {
                     row_doc.apply_values(values);
                 }
-                docs.push((row_doc, false, self.state.manual_width_mm));
+                row_docs.push(row_doc);
             }
-        } else {
-            // Collect all non-empty tracks (or just the single requested preview item).
-            let mut track_entries: Vec<(usize, ptouch_render::document::LabelDocument, Option<f64>)> =
-                Vec::new();
-            for idx in 0..self.state.tracks.len() {
-                let doc = self.state.track_document(idx);
-                let manual_w = self.state.tracks[idx].manual_width_mm;
-                if !doc.elements.is_empty() || manual_w.is_some() {
-                    track_entries.push((idx, doc, manual_w));
+            for row_doc in row_docs {
+                match self.render_doc_strips_for_print(&row_doc, false, manual_w, margins, false) {
+                    Ok(strips) => {
+                        for _ in 0..copies {
+                            raster_rows.extend(strips.iter().cloned());
+                        }
+                    }
+                    Err(err) => {
+                        self.state.status_message = err;
+                        return;
+                    }
                 }
             }
-            let single_only = track_entries.len() == 1;
+        } else {
+            let count = self.state.tracks.len();
+            let mut all_strips: Vec<Vec<Vec<u8>>> = Vec::new();
+            let mut printable_tracks = Vec::new();
+            for idx in 0..count {
+                if self.state.is_track_absorbed_by_prev(idx) {
+                    continue;
+                }
+                let doc = self.state.track_document(idx);
+                let manual_w = self.state.tracks[idx].manual_width_mm;
+                let margins = self.state.tracks[idx].effective_margins_mm();
+                let joined = self.state.tracks[idx].joined_with_next && idx + 1 < count;
+                if !doc.elements.is_empty() || manual_w.is_some() {
+                    printable_tracks.push((idx, doc, manual_w, margins, joined));
+                }
+            }
+            let single_only = printable_tracks.len() == 1;
+            for (t_idx, doc, manual_w, margins, joined) in printable_tracks {
+                let apply_range = single_only && t_idx == self.state.active_track;
+                match self.render_doc_strips_for_print(&doc, apply_range, manual_w, margins, joined)
+                {
+                    Ok(strips) => all_strips.extend(strips),
+                    Err(err) => {
+                        self.state.status_message = err;
+                        return;
+                    }
+                }
+            }
             match single_index {
                 Some(item_idx) => {
-                    if let Some((t_idx, doc, manual_w)) = track_entries.into_iter().nth(item_idx) {
-                        docs.push((doc, single_only && t_idx == self.state.active_track, manual_w));
+                    if let Some(strip) = all_strips.into_iter().nth(item_idx) {
+                        raster_rows.push(strip);
                     }
                 }
                 None => {
-                    for (t_idx, doc, manual_w) in track_entries {
-                        docs.push((doc, single_only && t_idx == self.state.active_track, manual_w));
+                    for strip in all_strips {
+                        for _ in 0..copies {
+                            raster_rows.push(strip.clone());
+                        }
                     }
                 }
             }
         }
 
-        if docs.is_empty() {
+        if raster_rows.is_empty() {
             self.state.status_message = "No printable labels selected.".into();
             return;
         }
 
-        let mut base_rasters: Vec<Vec<Vec<u8>>> = Vec::with_capacity(docs.len());
-        for (doc, apply_range, manual_w) in &docs {
-            match self.render_doc_for_print(doc, *apply_range, *manual_w) {
-                Ok(lines) => base_rasters.push(lines),
-                Err(err) => {
-                    self.state.status_message = format!("Render error: {err}");
-                    return;
-                }
-            }
-        }
-
-        // Expand copies in order (for each copy, print the sequence of labels).
-        let mut pages: Vec<Vec<Vec<u8>>> = Vec::with_capacity(base_rasters.len() * copies);
-        for _ in 0..copies {
-            for raster in &base_rasters {
-                pages.push(raster.clone());
-            }
-        }
+        let pages = raster_rows;
 
         let total = pages.len();
         let cancellation = ptouch_core::CancellationToken::default();
@@ -1090,6 +1185,39 @@ impl eframe::App for PtouchApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show_editor(ui);
     }
+}
+
+/// Slice a double-height rendered bitmap (`height >= 2 * single_px`) horizontally
+/// into Top Half (`0..single_px`) and Bottom Half (`single_px..2*single_px`) strips.
+pub(crate) fn split_double_height_bitmap(
+    full: &ptouch_render::bitmap::LabelBitmap,
+    single_px: u32,
+) -> (
+    ptouch_render::bitmap::LabelBitmap,
+    ptouch_render::bitmap::LabelBitmap,
+) {
+    let w = full.width().max(1);
+    let h = single_px.max(1);
+    let mut top = ptouch_render::bitmap::LabelBitmap::new(w, h);
+    let mut bot = ptouch_render::bitmap::LabelBitmap::new(w, h);
+    for y in 0..h {
+        if y < full.height() {
+            for x in 0..w {
+                if full.get_pixel(x, y) {
+                    top.set_pixel(x, y, true);
+                }
+            }
+        }
+        let by = y + h;
+        if by < full.height() {
+            for x in 0..w {
+                if full.get_pixel(x, by) {
+                    bot.set_pixel(x, y, true);
+                }
+            }
+        }
+    }
+    (top, bot)
 }
 
 fn commit_focus(ctx: &egui::Context) {

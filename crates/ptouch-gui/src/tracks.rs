@@ -32,6 +32,17 @@ pub struct LabelTrack {
     pub elements: Vec<LabelElement>,
     /// When `Some(mm)`, auto-width is disabled and the label uses this fixed width.
     pub manual_width_mm: Option<f64>,
+    /// Whether custom left/right margins are enabled for this label.
+    pub custom_margins: bool,
+    /// When true, left and right margins stay synchronized.
+    pub equal_margins: bool,
+    /// Left margin in millimeters (applied when `custom_margins` is true).
+    pub margin_left_mm: f64,
+    /// Right margin in millimeters (applied when `custom_margins` is true).
+    pub margin_right_mm: f64,
+    /// When true, this track and the immediately following track are joined into
+    /// a single double-height editable label that prints as Top + Bottom strips.
+    pub joined_with_next: bool,
     /// Whole-label horizontal mirror for this track.
     pub flip_h: bool,
     /// Whole-label vertical mirror for this track.
@@ -57,6 +68,11 @@ impl LabelTrack {
             name: name.into(),
             elements: Vec::new(),
             manual_width_mm: None,
+            custom_margins: false,
+            equal_margins: true,
+            margin_left_mm: 2.0,
+            margin_right_mm: 2.0,
+            joined_with_next: false,
             flip_h: false,
             flip_v: false,
             preview_bitmap: None,
@@ -78,6 +94,21 @@ impl LabelTrack {
             return bm.width() as f32 * 25.4 / f32::from(dpi.max(1));
         }
         EMPTY_LABEL_DISPLAY_MM
+    }
+
+    /// Active left and right margins (mm), or `(0.0, 0.0)` when custom margins are off.
+    pub fn effective_margins_mm(&self) -> (f64, f64) {
+        if self.custom_margins {
+            let l = self.margin_left_mm.clamp(0.0, 100.0);
+            let r = if self.equal_margins {
+                l
+            } else {
+                self.margin_right_mm.clamp(0.0, 100.0)
+            };
+            (l, r)
+        } else {
+            (0.0, 0.0)
+        }
     }
 
     /// True when this track has printable content (either elements or a manual canvas).
@@ -102,11 +133,25 @@ struct SerializedTrack {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manual_width_mm: Option<f64>,
     #[serde(default)]
+    custom_margins: bool,
+    #[serde(default = "default_true")]
+    equal_margins: bool,
+    #[serde(default)]
+    margin_left_mm: f64,
+    #[serde(default)]
+    margin_right_mm: f64,
+    #[serde(default)]
+    joined_with_next: bool,
+    #[serde(default)]
     flip_h: bool,
     #[serde(default)]
     flip_v: bool,
     #[serde(default)]
     elements: Vec<LabelElement>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,6 +169,11 @@ pub struct LoadedProject {
 pub struct LoadedTrack {
     pub name: String,
     pub manual_width_mm: Option<f64>,
+    pub custom_margins: bool,
+    pub equal_margins: bool,
+    pub margin_left_mm: f64,
+    pub margin_right_mm: f64,
+    pub joined_with_next: bool,
     pub flip_h: bool,
     pub flip_v: bool,
     pub elements: Vec<LabelElement>,
@@ -149,9 +199,12 @@ pub fn serialize_project_toml(
     let mut toml_str = primary.to_toml_string().map_err(|e| e.to_string())?;
 
     let needs_extension = tracks.len() > 1
-        || tracks
-            .first()
-            .is_some_and(|t| t.manual_width_mm.is_some() || t.name != "Label 1");
+        || tracks.first().is_some_and(|t| {
+            t.manual_width_mm.is_some()
+                || t.custom_margins
+                || t.joined_with_next
+                || t.name != "Label 1"
+        });
 
     if needs_extension {
         let ext = StudioExtension {
@@ -161,6 +214,11 @@ pub fn serialize_project_toml(
                 .map(|t| SerializedTrack {
                     name: t.name.clone(),
                     manual_width_mm: t.manual_width_mm,
+                    custom_margins: t.custom_margins,
+                    equal_margins: t.equal_margins,
+                    margin_left_mm: t.margin_left_mm,
+                    margin_right_mm: t.margin_right_mm,
+                    joined_with_next: t.joined_with_next,
                     flip_h: t.flip_h,
                     flip_v: t.flip_v,
                     elements: t.elements.clone(),
@@ -205,6 +263,19 @@ pub fn parse_project_toml(text: &str) -> Result<LoadedProject, String> {
                 manual_width_mm: t
                     .manual_width_mm
                     .filter(|w| w.is_finite() && *w >= MIN_MANUAL_WIDTH_MM),
+                custom_margins: t.custom_margins,
+                equal_margins: t.equal_margins,
+                margin_left_mm: if t.margin_left_mm.is_finite() {
+                    t.margin_left_mm.clamp(0.0, 100.0)
+                } else {
+                    2.0
+                },
+                margin_right_mm: if t.margin_right_mm.is_finite() {
+                    t.margin_right_mm.clamp(0.0, 100.0)
+                } else {
+                    2.0
+                },
+                joined_with_next: t.joined_with_next,
                 flip_h: t.flip_h,
                 flip_v: t.flip_v,
                 elements: doc_check.elements,
@@ -224,6 +295,11 @@ pub fn parse_project_toml(text: &str) -> Result<LoadedProject, String> {
     let track = LoadedTrack {
         name: "Label 1".to_string(),
         manual_width_mm: None,
+        custom_margins: false,
+        equal_margins: true,
+        margin_left_mm: 2.0,
+        margin_right_mm: 2.0,
+        joined_with_next: false,
         flip_h: document.flip_h,
         flip_v: document.flip_v,
         elements: document.elements.clone(),

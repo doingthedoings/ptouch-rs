@@ -6,7 +6,6 @@
 use crate::{batch_edit::SharedEdit, state::AppState};
 use ptouch_render::{
     document::ObjectContent,
-    object_layout::Placement,
     styled_text::{StylePatch, style_regions},
 };
 
@@ -128,54 +127,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     let same_type = objects.iter().all(|object| {
         std::mem::discriminant(&object.content) == std::mem::discriminant(&objects[0].content)
     });
-    let hosts: Vec<_> = objects
-        .iter()
-        .filter(|object| {
-            object
-                .scene
-                .as_ref()
-                .is_none_or(|scene| scene.anchor.is_none())
-        })
-        .collect();
-    let all_flow = !hosts.is_empty()
-        && hosts.iter().all(|object| {
-            object
-                .layout
-                .as_ref()
-                .is_some_and(|layout| layout.placement == Placement::Flow)
-        });
     let mut changes = Vec::new();
     let revision = state.selection_revision;
     let feedback_id = ui
         .id()
         .with(("shared_edit_error", revision, state.editor_generation));
-    if all_flow {
-        ui.label("Sequence");
-        if let Some(value) = number(
-            ui,
-            revision,
-            "Item width",
-            &hosts
-                .iter()
-                .map(|object| object.frame.width_mm)
-                .collect::<Vec<_>>(),
-            "Different values",
-        ) {
-            changes.push(SharedEdit::ItemWidth(value));
-        }
-        if let Some(value) = number(
-            ui,
-            revision,
-            "Gap",
-            &hosts
-                .iter()
-                .map(|object| object.frame.gap_mm)
-                .collect::<Vec<_>>(),
-            "Different values",
-        ) {
-            changes.push(SharedEdit::Gap(value));
-        }
-    }
     if all_text {
         ui.separator();
         ui.label("Text format");

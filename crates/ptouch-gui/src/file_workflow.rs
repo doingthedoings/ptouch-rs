@@ -54,6 +54,8 @@ pub fn save_to(state: &mut AppState, kind: SaveKind, selected: Option<&Path>) ->
     let document = state.document();
     let is_plain_single = state.tracks.len() == 1
         && state.tracks[0].manual_width_mm.is_none()
+        && !state.tracks[0].custom_margins
+        && !state.tracks[0].joined_with_next
         && state.tracks[0].name == "Label 1";
     let result = if is_plain_single {
         state.document_session.save(kind, selected, &document)

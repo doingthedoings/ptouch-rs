@@ -24,7 +24,7 @@ use crate::text::{TextAlign, TextRenderer};
 
 pub use crate::layout::{
     ContentBox, ContentGeometry, ElementBounds, PositionMode, RenderedLabel, TextBox,
-    VerticalAlign, render_document, render_document_with_width,
+    VerticalAlign, render_document, render_document_with_margins, render_document_with_width,
 };
 
 /// Newest supported on-disk layout format version.
