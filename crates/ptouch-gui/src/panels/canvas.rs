@@ -60,7 +60,6 @@ struct TrackGeometry {
     tape_rect: egui::Rect,
     label_rect: egui::Rect,
     handle_rect: egui::Rect,
-    callout_rect: egui::Rect,
     pill_rect: egui::Rect,
     texture_id: Option<egui::TextureId>,
 }
@@ -224,7 +223,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
             .color(crate::theme::ACCENT_HOVER),
         );
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(!active_gesture, |ui| {
             ui.checkbox(&mut state.snap_enabled, "Snap")
                 .on_hover_text("Snap dragged objects and label widths to the grid increment");
@@ -276,7 +275,10 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                 .on_hover_text("Choose the snap grid increment (in millimeters)");
             ui.toggle_value(&mut state.positions_open, "Positions")
                 .on_hover_text("Open the exact coordinates inspector table");
-
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(!active_gesture, |ui| {
             // Inkscape-style X / Y millimeter position controls for the selected object.
             if state.selected_indices().len() <= 1
                 && let Some(sel) = state.selected_element
@@ -288,7 +290,6 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                     .as_ref()
                     .is_some_and(|p| p.placement == ptouch_render::object_layout::Placement::Free);
                 if !attached {
-                    ui.separator();
                     let mut x_val = obj.frame.x_mm;
                     let mut y_val = obj.frame.y_mm;
                     let old_x = x_val;
@@ -301,7 +302,9 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                                 .speed(0.1)
                                 .suffix(" mm"),
                         )
-                        .on_hover_text("Selected object X position in mm from left edge of printable area");
+                        .on_hover_text(
+                            "Selected object X position in mm from left edge of printable area",
+                        );
                     ui.label(egui::RichText::new("Y:").small().strong());
                     let y_resp = ui
                         .add(
@@ -310,7 +313,9 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                                 .speed(0.1)
                                 .suffix(" mm"),
                         )
-                        .on_hover_text("Selected object Y position in mm from top edge of printable area");
+                        .on_hover_text(
+                            "Selected object Y position in mm from top edge of printable area",
+                        );
                     if x_resp.changed() || y_resp.changed() {
                         if let Some(before) = state.elements[sel].as_object().cloned() {
                             let mut candidate = before.clone();
@@ -339,11 +344,11 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                             }
                         }
                     }
+                    ui.separator();
                 }
             }
 
             // Custom Left / Right Margins toggle + Equal L/R toggle in top bar.
-            ui.separator();
             if ui
                 .toggle_value(&mut state.custom_margins, "Custom margins")
                 .on_hover_text(
@@ -377,7 +382,9 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                             .speed(0.2)
                             .suffix(" mm"),
                     )
-                    .on_hover_text("Left margin width in millimeters (or drag the left margin handle on the label)")
+                    .on_hover_text(
+                        "Left margin width in millimeters (or drag the left margin handle on the label)",
+                    )
                     .changed()
                 {
                     if state.equal_margins {
@@ -395,7 +402,9 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                                 .speed(0.2)
                                 .suffix(" mm"),
                         )
-                        .on_hover_text("Right margin width in millimeters (or drag the right margin handle on the label)")
+                        .on_hover_text(
+                            "Right margin width in millimeters (or drag the right margin handle on the label)",
+                        )
                         .changed()
                     {
                         state.mark_dirty();
@@ -732,7 +741,6 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                     tape_rect,
                     label_rect,
                     handle_rect,
-                    callout_rect,
                     pill_rect,
                     texture_id,
                 });
@@ -1095,8 +1103,8 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                         egui::RichText::new(&tg.name).color(crate::theme::TEXT_SECONDARY)
                     };
                     if ui
-                        .add(egui::Button::new(name_text).frame(false))
-                        .on_hover_text("Click to make this label active for editing")
+                        .add(egui::Button::new(name_text).frame(false).truncate())
+                        .on_hover_text(format!("{} — click to make this label active for editing", tg.name))
                         .clicked()
                     {
                         pending_activate = Some(tg.idx);

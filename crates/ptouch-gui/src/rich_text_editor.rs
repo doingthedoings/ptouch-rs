@@ -452,7 +452,7 @@ enum Action {
 }
 
 /// Changes the authoritative text only after IME composition is committed.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     content: &mut String,

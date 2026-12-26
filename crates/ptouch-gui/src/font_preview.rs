@@ -769,6 +769,7 @@ pub fn show_font_picker_row(
 
 /// Backward-compatible font list helper (used when no persistent `FontLibraryState`
 /// is provided, e.g. in standalone unit tests).
+#[allow(dead_code)]
 pub fn show_font_list(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,

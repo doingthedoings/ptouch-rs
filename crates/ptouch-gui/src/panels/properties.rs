@@ -60,21 +60,30 @@ fn show_selected_properties(ui: &mut egui::Ui, state: &mut AppState) {
         .get(selected)
         .and_then(Option::as_ref)
     {
-        ui.label("Position");
-        egui::Grid::new("resolved_position")
-            .num_columns(2)
-            .show(ui, |ui| {
-                for (name, value) in [
-                    ("X", frame.x_mm),
-                    ("Y", frame.y_mm),
-                    ("Right edge", frame.x_mm + frame.width_mm),
-                ] {
-                    ui.label(name);
-                    ui.label(format!("{value:.3} mm"));
-                    ui.end_row();
-                }
-            });
-        ui.small("Positions start at the upper left corner of the printable area.");
+        ui.collapsing(
+            format!(
+                "Position: X {:.1} · Y {:.1} · R {:.1} mm",
+                frame.x_mm,
+                frame.y_mm,
+                frame.x_mm + frame.width_mm
+            ),
+            |ui| {
+                egui::Grid::new("resolved_position")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for (name, value) in [
+                            ("X", frame.x_mm),
+                            ("Y", frame.y_mm),
+                            ("Right edge", frame.x_mm + frame.width_mm),
+                        ] {
+                            ui.label(name);
+                            ui.label(format!("{value:.3} mm"));
+                            ui.end_row();
+                        }
+                    });
+                ui.small("Positions start at the upper left corner of the printable area.");
+            },
+        );
         ui.separator();
     }
 
@@ -831,11 +840,12 @@ fn show_text_object_wysiwyg_preview(
         texture: Option<egui::TextureHandle>,
     }
 
+    let active_tape_px = state.active_tape_width_px();
     let key = (
         state.edit_revision,
         state.selected_element,
         state.font_name.clone(),
-        state.tape_width_px,
+        active_tape_px,
         state.target_dpi(),
     );
     let cache_id = egui::Id::new("ptouch_text_wysiwyg_preview");
@@ -847,22 +857,25 @@ fn show_text_object_wysiwyg_preview(
     let texture = if let Some(c) = cached {
         c.texture
     } else {
+        let target_dpi = state.target_dpi();
         let mut isolated = object.clone();
         isolated.frame.x_mm = 0.0;
+        isolated.frame.y_mm = 0.0;
         isolated.sequence = None;
         isolated.scene = None;
+        let needed_h_px =
+            ((isolated.frame.height_mm * f64::from(target_dpi) / 25.4).ceil() as u32).saturating_add(4);
+        let tape_px = needed_h_px.max(active_tape_px).clamp(16, 2048);
         let doc = ptouch_render::document::LabelDocument {
             version: state.document_version.max(15),
             tape_width_mm: state.tape_width_mm,
-            dpi: state.target_dpi(),
+            dpi: target_dpi,
             font_name: state.font_name.clone(),
             font_margin: state.font_margin,
             flip_h: false,
             flip_v: false,
             elements: vec![LabelElement::Object(isolated)],
         };
-        let target_dpi = state.target_dpi();
-        let tape_px = state.tape_width_px.max(16);
         let renderer = state
             .scene_measurement_renderer
             .get_or_insert_with(ptouch_render::text::TextRenderer::new);

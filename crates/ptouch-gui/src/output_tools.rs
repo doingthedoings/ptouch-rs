@@ -83,6 +83,7 @@ pub fn prepare(state: &AppState, calibrated: bool) -> Result<Cow<'_, LabelBitmap
     }
 }
 
+#[allow(dead_code)]
 pub fn show_controls(ui: &mut egui::Ui, state: &mut AppState) {
     ui.add_space(4.0);
     ui.label("Output");
@@ -144,6 +145,7 @@ pub fn show_controls(ui: &mut egui::Ui, state: &mut AppState) {
 }
 
 /// Shade the omitted tape without changing the document or the object hit map.
+#[allow(dead_code)]
 pub fn paint_range(painter: &egui::Painter, label_rect: egui::Rect, state: &AppState) {
     if !state.output_range.enabled {
         return;

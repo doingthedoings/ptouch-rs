@@ -14,6 +14,7 @@ use ptouch_render::{
 
 use crate::{scene_edit::SceneSnapshot, state::AppState};
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum SharedEdit {
     Width(f64, bool),

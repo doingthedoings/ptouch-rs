@@ -132,6 +132,12 @@ impl PtouchApp {
         if std::env::var_os("PTOUCH_GUI_OPEN_INFO").is_some() {
             app.state.info_open = true;
         }
+        if std::env::var_os("PTOUCH_GUI_SELECT_FIRST").is_some() && !app.state.elements.is_empty() {
+            app.state.select_canvas_target(Some(crate::state::CanvasTarget {
+                element: 0,
+                edit: crate::state::CanvasEditTarget::Content,
+            }));
+        }
         app
     }
 
