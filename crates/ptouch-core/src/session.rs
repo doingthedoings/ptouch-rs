@@ -3095,4 +3095,59 @@ mod tests {
         assert!(matches!(err, PtouchError::UnsupportedOperation(_)));
         assert!(session.transport.writes.borrow().is_empty());
     }
+
+    #[test]
+    fn e560bt_standalone_full_cut_each_pages_emit_identical_headers_and_margins() {
+        let mut session = PrinterSession::new(
+            ScriptedTransport::new(),
+            ModelProfile::e560bt_bluetooth(),
+        );
+        let mut init_reply = [0u8; STATUS_PACKET_SIZE];
+        init_reply[..5].copy_from_slice(&[0x80, 0x20, 0x42, 0x30, 0x7f]);
+        init_reply[10] = 24;
+        init_reply[11] = 1; // Laminated
+        session.transport.status_reply.set(Some(init_reply));
+        let phase_packet = |status_type: u8, phase_type: u8| {
+            let mut pkt = init_reply;
+            pkt[18] = status_type;
+            pkt[19] = phase_type;
+            pkt.to_vec()
+        };
+        let opts = protocol::JobOptions {
+            media_width: 24,
+            chain_print: false,
+            cut_mode: protocol::CutMode::FullCutEach,
+            trailing_margin_dots: Some(14),
+            quality: protocol::PrintQuality::HighRes,
+            ..Default::default()
+        };
+
+        let mut pages = Vec::new();
+        for _ in 0..2 {
+            session.transport.status_reply.set(Some(init_reply));
+            session.init().unwrap();
+            session.transport.writes.borrow_mut().clear();
+            session.transport.reads.borrow_mut().extend([
+                phase_packet(6, 1),
+                phase_packet(1, 0),
+                phase_packet(6, 0),
+            ]);
+            session
+                .print_raster_with_job_options(&[vec![0xFF; 16]], opts)
+                .unwrap();
+            assert!(!session.is_mid_chain());
+            pages.push(
+                session
+                    .transport
+                    .writes
+                    .borrow_mut()
+                    .drain(..)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        // Both standalone pages must emit byte-identical commands (same n9=2,
+        // same M=0x40, same ESC i d 28 00, same 0x1A finalize).
+        assert_eq!(pages[0], pages[1]);
+        assert_eq!(pages[0].last().unwrap(), &vec![0x1A]);
+    }
 }

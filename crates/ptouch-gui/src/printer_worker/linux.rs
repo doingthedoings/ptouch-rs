@@ -158,11 +158,23 @@ pub(super) fn print_batch(
     let mut printer = open(address).map_err(PrintFailure::before_print)?;
     printer.set_cancellation_token(cancellation.clone());
     printer.init().map_err(PrintFailure::before_print)?;
+    let standalone_each = opts.cut_mode == ptouch_core::protocol::CutMode::FullCutEach;
     let last = rows.len() - 1;
     let mut result: Result<(), PtouchError> = Ok(());
     for (idx, lines) in rows.iter().enumerate() {
+        // In FullCutEach mode, print each label as a standalone single-page job
+        // (fresh init + n9=2 + 0x1A) over the same SPP connection so every label
+        // — especially split double-height halves — gets an identical pull tab
+        // and identical leading/trailing margins instead of chained page-2
+        // tightening.
+        if standalone_each && idx > 0 {
+            if let Err(err) = printer.init() {
+                result = Err(err);
+                break;
+            }
+        }
         let row_opts = JobOptions {
-            chain_print: idx < last,
+            chain_print: !standalone_each && idx < last,
             ..opts
         };
         result = printer.print_raster_job(lines, (idx == 0).then_some(expected), row_opts);
