@@ -1952,6 +1952,35 @@ impl AppState {
         self.track_tape_width_px(self.active_track)
     }
 
+    /// True when 180×360 DPI High-Res printing & preview mode is active on a
+    /// 180-DPI vertical printhead (e.g., PT-E560BT).
+    pub fn is_high_res_180x360(&self) -> bool {
+        self.printer_quality_modes
+            && self.target_dpi() == 180
+            && self.print_quality == PrintQuality::HighRes
+    }
+
+    /// Horizontal/display DPI used for canvas preview scaling and rulers
+    /// (`360` when `180×360 High-Res` is active, otherwise `target_dpi()`).
+    pub fn preview_render_dpi(&self) -> u16 {
+        if self.is_high_res_180x360() {
+            360
+        } else {
+            self.target_dpi()
+        }
+    }
+
+    /// Display vertical height in square screen pixels for the active track
+    /// (`2 × active_tape_width_px` in `180×360 High-Res` so rectangular thermal
+    /// dots display at true 1:1 physical proportions).
+    pub fn preview_display_tape_px(&self) -> u32 {
+        if self.is_high_res_180x360() {
+            self.active_tape_width_px().saturating_mul(2)
+        } else {
+            self.active_tape_width_px()
+        }
+    }
+
     /// True if track `idx` is the absorbed bottom half of track `idx - 1`.
     pub fn is_track_absorbed_by_prev(&self, idx: usize) -> bool {
         idx > 0

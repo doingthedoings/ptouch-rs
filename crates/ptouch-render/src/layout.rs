@@ -1085,13 +1085,31 @@ fn render_object_content(
             tone,
             ..
         } => {
-            let decoded = if bitmap.is_some() && coverage.is_some() {
-                None
+            // When custom shading / dithering / halftone is active, resample the
+            // source grayscale image to the target dot resolution FIRST and then
+            // dither/halftone directly on the thermal dot grid (avoiding Moiré /
+            // giant checkerboard artifacts from nearest-neighbor downscaling!).
+            let target_h = if !tone.is_default() && !image_data.is_empty() {
+                if let Some(bm) = bitmap.as_ref()
+                    && bm.width() > 0
+                    && bm.height() > 0
+                {
+                    let scale = (f64::from(width) / f64::from(bm.width()))
+                        .min(f64::from(height) / f64::from(bm.height()));
+                    Some(((f64::from(bm.height()) * scale).round() as u32).clamp(1, 2048))
+                } else {
+                    Some(height.clamp(1, 2048))
+                }
             } else {
+                None
+            };
+            let decoded = if target_h.is_some() || bitmap.is_none() || coverage.is_none() {
                 Some(image_loader::load_layer_from_reader(
                     Cursor::new(image_data),
-                    &tone.to_load_options(None),
+                    &tone.to_load_options(target_h),
                 )?)
+            } else {
+                None
             };
             let ink = decoded
                 .as_ref()
@@ -1119,13 +1137,36 @@ fn render_object_content(
             tone,
             ..
         } => {
-            let source = match bitmap {
-                Some(bitmap) => Cow::Borrowed(bitmap),
-                None if !image_data.is_empty() => Cow::Owned(image_loader::load_image_from_reader(
+            let target_h = if !tone.is_default() && !image_data.is_empty() {
+                if let Some(bm) = bitmap.as_ref()
+                    && bm.width() > 0
+                    && bm.height() > 0
+                {
+                    let scale = (f64::from(width) / f64::from(bm.width()))
+                        .min(f64::from(height) / f64::from(bm.height()));
+                    Some(((f64::from(bm.height()) * scale).round() as u32).clamp(1, 2048))
+                } else {
+                    Some(height.clamp(1, 2048))
+                }
+            } else {
+                None
+            };
+            let source = if let Some(th) = target_h {
+                Cow::Owned(image_loader::load_image_from_reader(
                     Cursor::new(image_data),
-                    &tone.to_load_options(None),
-                )?),
-                None => return Err(RenderError::Layout("image object has no image data".into())),
+                    &tone.to_load_options(Some(th)),
+                )?)
+            } else {
+                match bitmap {
+                    Some(bitmap) => Cow::Borrowed(bitmap),
+                    None if !image_data.is_empty() => Cow::Owned(
+                        image_loader::load_image_from_reader(
+                            Cursor::new(image_data),
+                            &tone.to_load_options(None),
+                        )?,
+                    ),
+                    None => return Err(RenderError::Layout("image object has no image data".into())),
+                }
             };
             let (bitmap, geometry) = render_contained(
                 &source,

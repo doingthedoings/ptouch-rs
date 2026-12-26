@@ -128,6 +128,29 @@ impl LabelBitmap {
         out
     }
 
+    /// Convert to an RGBA image stretched vertically by `scale_y` (nearest-neighbor)
+    /// so anisotropic 180×360 DPI bitmaps display at exact 1:1 physical aspect ratio.
+    pub fn to_rgba_image_stretched_y(&self, scale_y: u32) -> RgbaImage {
+        let sy = scale_y.max(1);
+        if sy == 1 {
+            return self.to_rgba_image();
+        }
+        let mut img = RgbaImage::new(self.width, self.height.saturating_mul(sy));
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let pixel = if self.get_pixel(x, y) {
+                    image::Rgba([0, 0, 0, 255])
+                } else {
+                    image::Rgba([255, 255, 255, 255])
+                };
+                for dy in 0..sy {
+                    img.put_pixel(x, y * sy + dy, pixel);
+                }
+            }
+        }
+        img
+    }
+
     /// Horizontally concatenate two bitmaps. The heights must match, or
     /// the shorter one is centered vertically within the taller one.
     pub fn append(&self, other: &LabelBitmap) -> LabelBitmap {

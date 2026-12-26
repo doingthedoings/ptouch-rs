@@ -453,14 +453,15 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
     ui.separator();
 
     let canvas_size = ui.available_size();
-    let dpi = state.target_dpi();
+    let dpi = state.preview_render_dpi();
     let ppm = f32::from(dpi) / 25.4;
     let physical_mm = if state.tape_width_mm == 4 {
         3.5
     } else {
         f32::from(state.tape_width_mm)
     };
-    let single_printable_h = (state.tape_width_px as f32).max(1.0);
+    let stretch_y = if state.is_high_res_180x360() { 2 } else { 1 };
+    let single_printable_h = (state.tape_width_px.saturating_mul(stretch_y) as f32).max(1.0);
     let single_physical_h = (physical_mm * ppm).max(single_printable_h);
     let active_is_joined = state
         .tracks
@@ -472,7 +473,9 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
         state
             .preview_bitmap
             .as_ref()
-            .map_or(single_printable_h, |b| b.height() as f32)
+            .map_or(single_printable_h, |b| {
+                b.height().saturating_mul(stretch_y) as f32
+            })
             .max(1.0)
     };
     let physical_height = if active_is_joined {
@@ -1983,9 +1986,9 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                         let mut frame = dragged_frame(
                             &drag,
                             pos - drag.start,
-                            f64::from(state.active_tape_width_px()) * 25.4 / f64::from(dpi),
+                            state.printable_height_mm(),
                             snap_step,
-                            25.4 / f64::from(dpi),
+                            25.4 / f64::from(state.target_dpi()),
                         );
                         if drag.gap {
                             frame = drag.frame.clone();
@@ -2421,13 +2424,13 @@ fn editing_geometry(
         && let Some(content) = &item.content_box
         && let Some((x, y, w, h)) = state.element_rect_mm(index)
     {
-        let ppm = f64::from(state.target_dpi()) / 25.4;
+        let ppm = f64::from(state.preview_render_dpi()) / 25.4;
         let (margin_l_mm, _) = state.effective_margins_mm();
         let tape_width = state
             .preview_bitmap
             .as_ref()
             .map_or(0.0, |b| f64::from(b.width()));
-        let active_tape_h = f64::from(state.active_tape_width_px());
+        let active_tape_h = f64::from(state.preview_display_tape_px());
         let screen = |mut x: f64, mut y: f64| {
             x = (x + margin_l_mm) * ppm;
             y *= ppm;
@@ -2879,9 +2882,9 @@ fn keyboard_move(ui: &egui::Ui, state: &mut AppState, dpi: u16) {
         let frame = dragged_frame(
             &drag,
             delta,
-            f64::from(state.active_tape_width_px()) * 25.4 / f64::from(dpi),
+            state.printable_height_mm(),
             Some(0.1),
-            25.4 / f64::from(dpi),
+            25.4 / f64::from(state.target_dpi()),
         );
         let mut candidate = state.elements[index].as_object().unwrap().clone();
         candidate.frame = frame;

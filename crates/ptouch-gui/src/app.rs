@@ -168,10 +168,16 @@ impl PtouchApp {
 
         let (margin_l, margin_r) = self.state.effective_margins_mm();
         let tape_px = self.state.active_tape_width_px();
+        let high_res = self.state.is_high_res_180x360();
+        let (render_dpi, render_px) = if high_res {
+            (360u16, tape_px.saturating_mul(2))
+        } else {
+            (self.state.target_dpi(), tape_px)
+        };
         let result = match ptouch_render::document::render_document_with_margins(
             &self.state.document(),
-            tape_px,
-            self.state.target_dpi(),
+            render_px,
+            render_dpi,
             &mut self.renderer,
             self.state.manual_width_mm,
             margin_l,
@@ -184,7 +190,13 @@ impl PtouchApp {
                 self.state.preview_bounds = result.bounds;
                 self.state.preview_content_bounds = result.content_bounds;
                 self.state.preview_diagnostics = result.diagnostics;
-                result.bitmap
+                result.bitmap.map(|bm| {
+                    if high_res {
+                        bm.downsample_vertical_2x(tape_px)
+                    } else {
+                        bm
+                    }
+                })
             }
             Err(e) => {
                 error!("Render failed: {}", e);
@@ -197,7 +209,7 @@ impl PtouchApp {
         };
 
         if let Some(ref bitmap) = result {
-            let rgba = bitmap.to_rgba_image();
+            let rgba = bitmap.to_rgba_image_stretched_y(if high_res { 2 } else { 1 });
             let max_side = ctx.input(|i| i.max_texture_side);
 
             let rgba = if rgba.width() as usize > max_side || rgba.height() as usize > max_side {
@@ -234,7 +246,12 @@ impl PtouchApp {
     pub fn update_inactive_tracks(&mut self, ctx: &egui::Context) {
         self.state.ensure_tracks_nonempty();
         let active = self.state.active_track;
-        let dpi = self.state.target_dpi();
+        let high_res = self.state.is_high_res_180x360();
+        let render_dpi = if high_res {
+            360u16
+        } else {
+            self.state.target_dpi()
+        };
         let max_side = ctx.input(|i| i.max_texture_side);
         let count = self.state.tracks.len();
         for idx in 0..count {
@@ -245,6 +262,11 @@ impl PtouchApp {
             let manual_w = self.state.tracks[idx].manual_width_mm;
             let (margin_l, margin_r) = self.state.tracks[idx].effective_margins_mm();
             let track_px = self.state.track_tape_width_px(idx);
+            let render_px = if high_res {
+                track_px.saturating_mul(2)
+            } else {
+                track_px
+            };
             if self.state.tracks[idx].elements.is_empty() && manual_w.is_none() {
                 self.state.tracks[idx].preview_bitmap = None;
                 self.state.tracks[idx].preview_texture = None;
@@ -261,8 +283,8 @@ impl PtouchApp {
             self.state.tracks[idx].elements = doc.elements.clone();
             match ptouch_render::document::render_document_with_margins(
                 &doc,
-                track_px,
-                dpi,
+                render_px,
+                render_dpi,
                 &mut self.renderer,
                 manual_w,
                 margin_l,
@@ -272,8 +294,15 @@ impl PtouchApp {
                     self.state.tracks[idx].preview_bounds = rendered.bounds;
                     self.state.tracks[idx].preview_content_bounds = rendered.content_bounds;
                     self.state.tracks[idx].preview_diagnostics = rendered.diagnostics;
-                    if let Some(ref bitmap) = rendered.bitmap {
-                        let rgba = bitmap.to_rgba_image();
+                    let final_bm = rendered.bitmap.map(|bm| {
+                        if high_res {
+                            bm.downsample_vertical_2x(track_px)
+                        } else {
+                            bm
+                        }
+                    });
+                    if let Some(ref bitmap) = final_bm {
+                        let rgba = bitmap.to_rgba_image_stretched_y(if high_res { 2 } else { 1 });
                         let rgba = if rgba.width() as usize > max_side
                             || rgba.height() as usize > max_side
                         {
@@ -301,7 +330,7 @@ impl PtouchApp {
                     } else {
                         self.state.tracks[idx].preview_texture = None;
                     }
-                    self.state.tracks[idx].preview_bitmap = rendered.bitmap;
+                    self.state.tracks[idx].preview_bitmap = final_bm;
                 }
                 Err(e) => {
                     self.state.tracks[idx].preview_bitmap = None;
@@ -511,7 +540,13 @@ impl PtouchApp {
         self.state.print_preview.editor_items.clear();
 
         let count = self.state.tracks.len();
-        let dpi = self.state.target_dpi();
+        let high_res = self.state.is_high_res_180x360();
+        let dpi = if high_res {
+            360u16
+        } else {
+            self.state.target_dpi()
+        };
+        let stretch_y = if high_res { 2 } else { 1 };
         let single_px = self.state.tape_width_px;
         let mut display_idx = 0usize;
         for idx in 0..count {
@@ -526,65 +561,72 @@ impl PtouchApp {
                 continue;
             }
             let base_name = self.state.tracks[idx].name.clone();
-            if joined {
-                match ptouch_render::document::render_document_with_margins(
-                    &doc,
-                    single_px.saturating_mul(2),
-                    dpi,
-                    &mut self.renderer,
-                    manual_w,
-                    margins.0,
-                    margins.1,
-                ) {
-                    Ok(rendered) => {
-                        if let Some(full) = rendered.bitmap {
+            let target_h = if joined {
+                single_px.saturating_mul(2)
+            } else {
+                single_px
+            };
+            let render_h = target_h.saturating_mul(stretch_y);
+            match ptouch_render::document::render_document_with_margins(
+                &doc,
+                render_h,
+                dpi,
+                &mut self.renderer,
+                manual_w,
+                margins.0,
+                margins.1,
+            ) {
+                Ok(rendered) => {
+                    if let Some(raw_bm) = rendered.bitmap {
+                        let full = if high_res {
+                            raw_bm.downsample_vertical_2x(target_h)
+                        } else {
+                            raw_bm
+                        };
+                        if joined {
                             let (top_bm, bot_bm) = split_double_height_bitmap(&full, single_px);
                             display_idx += 1;
                             self.state.print_preview.editor_items.push(
-                                crate::print_preview::preview_item_from_bitmap(
+                                crate::print_preview::preview_item_from_bitmap_stretched(
                                     display_idx,
                                     format!("{base_name} (Top Half — trim bottom edge)"),
                                     &top_bm,
                                     dpi,
+                                    stretch_y,
                                     None,
                                     Some(idx),
                                 ),
                             );
                             display_idx += 1;
                             self.state.print_preview.editor_items.push(
-                                crate::print_preview::preview_item_from_bitmap(
+                                crate::print_preview::preview_item_from_bitmap_stretched(
                                     display_idx,
                                     format!("{base_name} (Bottom Half — trim top edge)"),
                                     &bot_bm,
                                     dpi,
+                                    stretch_y,
+                                    None,
+                                    Some(idx),
+                                ),
+                            );
+                        } else {
+                            display_idx += 1;
+                            self.state.print_preview.editor_items.push(
+                                crate::print_preview::preview_item_from_bitmap_stretched(
+                                    display_idx,
+                                    base_name,
+                                    &full,
+                                    dpi,
+                                    stretch_y,
                                     None,
                                     Some(idx),
                                 ),
                             );
                         }
                     }
-                    Err(err) => {
-                        self.state.status_message = err.to_string();
-                    }
                 }
-            } else {
-                display_idx += 1;
-                match crate::print_preview::render_preview_item_with_margins(
-                    display_idx,
-                    base_name,
-                    &doc,
-                    single_px,
-                    dpi,
-                    &mut self.renderer,
-                    None,
-                    Some(idx),
-                    manual_w,
-                    margins,
-                ) {
-                    Ok(item) => self.state.print_preview.editor_items.push(item),
-                    Err(err) => {
-                        self.state.status_message = err;
-                    }
+                Err(err) => {
+                    self.state.status_message = err.to_string();
                 }
             }
         }

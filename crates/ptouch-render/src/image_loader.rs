@@ -82,6 +82,14 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 /// Persistent per-image binarization / shading settings stored on `ObjectContent::Image`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,6 +105,10 @@ pub struct ImageToneOptions {
     pub halftone_cell: u8,
     #[serde(default, skip_serializing_if = "is_false")]
     pub invert: bool,
+    /// Detect solid white or black backgrounds (and pure white/black regions)
+    /// and leave them completely unshaded in dithering/halftone modes.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub clean_background: bool,
 }
 
 impl Default for ImageToneOptions {
@@ -106,6 +118,7 @@ impl Default for ImageToneOptions {
             threshold: None,
             halftone_cell: DEFAULT_HALFTONE_CELL,
             invert: false,
+            clean_background: true,
         }
     }
 }
@@ -121,6 +134,7 @@ impl ImageToneOptions {
             threshold: self.threshold,
             halftone_cell: self.halftone_cell,
             invert: self.invert,
+            clean_background: self.clean_background,
             target_height,
             auto_invert: self.is_default(),
         }
@@ -141,6 +155,8 @@ pub struct ImageLoadOptions {
     pub halftone_cell: u8,
     /// Explicit black/white inversion toggle.
     pub invert: bool,
+    /// Detect white or black backgrounds and keep them unshaded.
+    pub clean_background: bool,
     /// If set, scale the image so its height matches this value (maintaining
     /// aspect ratio). Scaling is done in grayscale before binarization.
     pub target_height: Option<u32>,
@@ -157,6 +173,7 @@ impl Default for ImageLoadOptions {
             threshold: None,
             halftone_cell: DEFAULT_HALFTONE_CELL,
             invert: false,
+            clean_background: true,
             target_height: None,
             auto_invert: true,
         }
@@ -429,40 +446,64 @@ fn convert_to_layer(
     options: &ImageLoadOptions,
 ) -> Result<crate::surface::RasterLayer> {
     check_layer_size(img.width(), img.height())?;
-    let mut pixels = img.into_luma_alpha8();
-    if let Some(target_height) = options.target_height
+    let pixels = img.into_luma_alpha8();
+    let (src_w, src_h) = pixels.dimensions();
+    let (gray, coverage) = if let Some(target_height) = options.target_height
         && target_height > 0
-        && target_height != pixels.height()
+        && target_height != src_h
     {
-        let width = (f64::from(pixels.width()) * f64::from(target_height)
-            / f64::from(pixels.height()))
-        .round()
-        .max(1.0);
+        let width = (f64::from(src_w) * f64::from(target_height) / f64::from(src_h))
+            .round()
+            .max(1.0);
         if width > f64::from(u32::MAX) {
             return Err(crate::RenderError::DimensionMismatch(
                 "image raster is too large".into(),
             ));
         }
-        check_layer_size(width as u32, target_height)?;
-        // Resize the source color and coverage together. Nearest sampling
-        // avoids mixing arbitrary hidden RGB into a visible icon edge.
-        pixels = image::imageops::resize(&pixels, width as u32, target_height, FilterType::Nearest);
-    }
-    let (width, height) = pixels.dimensions();
-    let mut gray = GrayImage::new(width, height);
-    let mut coverage = LabelBitmap::new(width, height);
-    for (x, y, pixel) in pixels.enumerate_pixels() {
-        let visible = pixel.0[1] >= 128;
-        gray.put_pixel(x, y, image::Luma([if visible { pixel.0[0] } else { 255 }]));
-        if visible {
-            coverage.set_pixel(x, y, true);
+        let target_w = width as u32;
+        check_layer_size(target_w, target_height)?;
+        // Premultiply visible luma onto white so smooth Triangle resampling never
+        // bleeds hidden transparent-black RGB into visible edges, while alpha stays crisp.
+        let mut matte = GrayImage::new(src_w, src_h);
+        for (x, y, p) in pixels.enumerate_pixels() {
+            let a = f32::from(p.0[1]) / 255.0;
+            let l = f32::from(p.0[0]) * a + 255.0 * (1.0 - a);
+            matte.put_pixel(x, y, image::Luma([l.round().clamp(0.0, 255.0) as u8]));
         }
-    }
+        let resized_gray = image::imageops::resize(&matte, target_w, target_height, FilterType::Triangle);
+        let resized_la = image::imageops::resize(&pixels, target_w, target_height, FilterType::Nearest);
+        let mut cov = LabelBitmap::new(target_w, target_height);
+        for (x, y, p) in resized_la.enumerate_pixels() {
+            if p.0[1] >= 128 {
+                cov.set_pixel(x, y, true);
+            }
+        }
+        (resized_gray, cov)
+    } else {
+        let mut gray = GrayImage::new(src_w, src_h);
+        let mut cov = LabelBitmap::new(src_w, src_h);
+        for (x, y, pixel) in pixels.enumerate_pixels() {
+            let visible = pixel.0[1] >= 128;
+            gray.put_pixel(x, y, image::Luma([if visible { pixel.0[0] } else { 255 }]));
+            if visible {
+                cov.set_pixel(x, y, true);
+            }
+        }
+        (gray, cov)
+    };
+    let (width, height) = gray.dimensions();
     let mode = match options.binarize {
         BinarizeMode::Auto => detect_binarize_mode(&gray),
         other => other,
     };
-    let mut ink = binarize_gray(&gray, mode, options.threshold, options.halftone_cell, options.invert);
+    let mut ink = binarize_gray(
+        &gray,
+        mode,
+        options.threshold,
+        options.halftone_cell,
+        options.invert,
+        options.clean_background,
+    );
     for y in 0..height {
         for x in 0..width {
             if !coverage.get_pixel(x, y) {
@@ -519,7 +560,14 @@ fn convert_to_bitmap(img: DynamicImage, options: &ImageLoadOptions) -> LabelBitm
         other => other,
     };
 
-    binarize_gray(&gray, mode, options.threshold, options.halftone_cell, inverted)
+    binarize_gray(
+        &gray,
+        mode,
+        options.threshold,
+        options.halftone_cell,
+        inverted,
+        options.clean_background,
+    )
 }
 
 fn binarize_gray(
@@ -528,21 +576,145 @@ fn binarize_gray(
     threshold: Option<u8>,
     halftone_cell: u8,
     inverted: bool,
+    clean_background: bool,
 ) -> LabelBitmap {
+    let bg_mask = if clean_background && mode != BinarizeMode::Threshold {
+        Some(detect_clean_background_mask(gray))
+    } else {
+        None
+    };
+    let mask_ref = bg_mask.as_deref();
     match mode {
         BinarizeMode::Threshold => {
             let thresh = threshold.unwrap_or_else(|| otsu_threshold(gray));
             threshold_binarize(gray, thresh, inverted)
         }
         BinarizeMode::Dither | BinarizeMode::Auto => {
-            floyd_steinberg_dither(gray, threshold.unwrap_or(128), inverted)
+            floyd_steinberg_dither(gray, threshold.unwrap_or(128), inverted, mask_ref)
         }
-        BinarizeMode::Atkinson => atkinson_dither(gray, threshold.unwrap_or(128), inverted),
+        BinarizeMode::Atkinson => {
+            atkinson_dither(gray, threshold.unwrap_or(128), inverted, mask_ref)
+        }
         BinarizeMode::Halftone => {
-            halftone_screen(gray, threshold.unwrap_or(128), halftone_cell, inverted)
+            halftone_screen(gray, threshold.unwrap_or(128), halftone_cell, inverted, mask_ref)
         }
-        BinarizeMode::Bayer => bayer_dither(gray, threshold.unwrap_or(128), inverted),
+        BinarizeMode::Bayer => bayer_dither(gray, threshold.unwrap_or(128), inverted, mask_ref),
     }
+}
+
+/// Detect border-connected near-white or near-black backgrounds plus pure
+/// white (`>= 248`) and pure black (`<= 7`) regions so dithering and halftone
+/// screens leave solid white/black backgrounds completely spotless.
+///
+/// Returns one entry per pixel:
+/// - `Some(false)` = locked pure white (paper)
+/// - `Some(true)` = locked pure black (ink)
+/// - `None` = midtone pixel eligible for dithering / halftone shading
+fn detect_clean_background_mask(gray: &GrayImage) -> Vec<Option<bool>> {
+    let (w, h) = gray.dimensions();
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let mut mask = vec![None; w_us * h_us];
+    if w_us == 0 || h_us == 0 {
+        return mask;
+    }
+
+    // Lock extreme pure white and pure black everywhere so outlines & white
+    // interiors never pick up stray shading dots.
+    for y in 0..h_us {
+        for x in 0..w_us {
+            let l = gray.get_pixel(x as u32, y as u32).0[0];
+            if l >= 248 {
+                mask[y * w_us + x] = Some(false);
+            } else if l <= 7 {
+                mask[y * w_us + x] = Some(true);
+            }
+        }
+    }
+
+    // Inspect border pixels to detect a solid white or black backdrop (even
+    // with mild JPEG compression artifacts in the 225..255 or 0..30 range).
+    let mut border_total = 0usize;
+    let mut border_light = 0usize;
+    let mut border_dark = 0usize;
+    let mut border_coords = Vec::with_capacity(2 * (w_us + h_us));
+    for x in 0..w_us {
+        border_coords.push((x, 0));
+        if h_us > 1 {
+            border_coords.push((x, h_us - 1));
+        }
+    }
+    for y in 1..h_us.saturating_sub(1) {
+        border_coords.push((0, y));
+        if w_us > 1 {
+            border_coords.push((w_us - 1, y));
+        }
+    }
+    for &(x, y) in &border_coords {
+        let l = gray.get_pixel(x as u32, y as u32).0[0];
+        border_total += 1;
+        if l >= 225 {
+            border_light += 1;
+        } else if l <= 30 {
+            border_dark += 1;
+        }
+    }
+
+    let (flood_is_white, flood_match): (bool, fn(u8) -> bool) =
+        if border_light * 4 >= border_total.max(1) {
+            (true, |l| l >= 225)
+        } else if border_dark * 4 >= border_total.max(1) {
+            (false, |l| l <= 30)
+        } else {
+            return mask;
+        };
+
+    // Flood-fill border-connected background pixels so JPEG-noisy white/black
+    // margins never get speckled with halftone or dither dots.
+    let mut visited = vec![false; w_us * h_us];
+    let mut queue = std::collections::VecDeque::new();
+    let locked_val = Some(!flood_is_white);
+    for (x, y) in border_coords {
+        let idx = y * w_us + x;
+        if !visited[idx] && flood_match(gray.get_pixel(x as u32, y as u32).0[0]) {
+            visited[idx] = true;
+            mask[idx] = locked_val;
+            queue.push_back((x, y));
+        }
+    }
+    while let Some((cx, cy)) = queue.pop_front() {
+        for (nx, ny) in [
+            (cx.wrapping_sub(1), cy),
+            (cx + 1, cy),
+            (cx, cy.wrapping_sub(1)),
+            (cx, cy + 1),
+        ] {
+            if nx < w_us && ny < h_us {
+                let nidx = ny * w_us + nx;
+                if !visited[nidx] && flood_match(gray.get_pixel(nx as u32, ny as u32).0[0]) {
+                    visited[nidx] = true;
+                    mask[nidx] = locked_val;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+    }
+
+    mask
+}
+
+/// Smooth gamma-based exposure mapping (`0..=255` -> `0.0..=255.0`) that keeps
+/// pure black (`0`) pinned at `0` and pure white (`255`) pinned at `255` for
+/// every threshold setting while darkening/lightening midtones naturally.
+fn apply_exposure(luma: u8, threshold: u8) -> f32 {
+    if threshold == 128 {
+        return f32::from(luma);
+    }
+    let norm = (f32::from(luma) / 255.0).clamp(0.0, 1.0);
+    // Map threshold 0..255 -> gamma 0.25..4.0 (128 -> 1.0).
+    let exp = (f32::from(threshold) - 128.0) / 64.0;
+    let gamma = 2.0_f32.powf(exp).clamp(0.2, 5.0);
+    (norm.powf(gamma) * 255.0).clamp(0.0, 255.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -623,18 +795,21 @@ fn threshold_binarize(gray: &GrayImage, thresh: u8, inverted: bool) -> LabelBitm
 
 /// Floyd-Steinberg error-diffusion dithering.
 ///
-/// `threshold` shifts tonal bias (`128` = neutral; higher values darken shadows,
-/// lower values lighten highlights).
-fn floyd_steinberg_dither(gray: &GrayImage, threshold: u8, inverted: bool) -> LabelBitmap {
+/// `threshold` adjusts gamma exposure (`128` = neutral; higher values darken
+/// midtones, lower values lighten midtones) while preserving pure white/black.
+fn floyd_steinberg_dither(
+    gray: &GrayImage,
+    threshold: u8,
+    inverted: bool,
+    bg_mask: Option<&[Option<bool>]>,
+) -> LabelBitmap {
     let (w, h) = gray.dimensions();
     let w = w as usize;
     let h = h as usize;
-    let bias = 128.0 - f32::from(threshold);
 
-    // Work buffer in f32 to accumulate fractional errors.
     let mut buf: Vec<f32> = gray
         .pixels()
-        .map(|p| (f32::from(p.0[0]) + bias).clamp(0.0, 255.0))
+        .map(|p| apply_exposure(p.0[0], threshold))
         .collect();
 
     let mut bmp = LabelBitmap::new(w as u32, h as u32);
@@ -642,6 +817,13 @@ fn floyd_steinberg_dither(gray: &GrayImage, threshold: u8, inverted: bool) -> La
     for y in 0..h {
         for x in 0..w {
             let idx = y * w + x;
+            if let Some(Some(locked_black)) = bg_mask.and_then(|m| m.get(idx)).copied() {
+                let is_fg = if inverted { !locked_black } else { locked_black };
+                if is_fg {
+                    bmp.set_pixel(x as u32, y as u32, true);
+                }
+                continue;
+            }
             let old = buf[idx].clamp(0.0, 255.0);
             let new = if old < 128.0 { 0.0 } else { 255.0 };
             let err = old - new;
@@ -671,21 +853,32 @@ fn floyd_steinberg_dither(gray: &GrayImage, threshold: u8, inverted: bool) -> La
 
 /// Bill Atkinson error-diffusion dithering (diffuses 6/8 of quantization error
 /// across 6 neighbors — crisp highlights and deep blacks on thermal printers).
-fn atkinson_dither(gray: &GrayImage, threshold: u8, inverted: bool) -> LabelBitmap {
+fn atkinson_dither(
+    gray: &GrayImage,
+    threshold: u8,
+    inverted: bool,
+    bg_mask: Option<&[Option<bool>]>,
+) -> LabelBitmap {
     let (w, h) = gray.dimensions();
     let w = w as usize;
     let h = h as usize;
-    let bias = 128.0 - f32::from(threshold);
 
     let mut buf: Vec<f32> = gray
         .pixels()
-        .map(|p| (f32::from(p.0[0]) + bias).clamp(0.0, 255.0))
+        .map(|p| apply_exposure(p.0[0], threshold))
         .collect();
     let mut bmp = LabelBitmap::new(w as u32, h as u32);
 
     for y in 0..h {
         for x in 0..w {
             let idx = y * w + x;
+            if let Some(Some(locked_black)) = bg_mask.and_then(|m| m.get(idx)).copied() {
+                let is_fg = if inverted { !locked_black } else { locked_black };
+                if is_fg {
+                    bmp.set_pixel(x as u32, y as u32, true);
+                }
+                continue;
+            }
             let old = buf[idx].clamp(0.0, 255.0);
             let new = if old < 128.0 { 0.0 } else { 255.0 };
             let share = (old - new) / 8.0;
@@ -717,20 +910,28 @@ fn halftone_screen(
     threshold: u8,
     cell_size: u8,
     inverted: bool,
+    bg_mask: Option<&[Option<bool>]>,
 ) -> LabelBitmap {
     let (w, h) = gray.dimensions();
+    let w_us = w as usize;
     let mut bmp = LabelBitmap::new(w, h);
     let cell = f32::from(cell_size.clamp(3, 12));
-    let bias = (128.0 - f32::from(threshold)) / 255.0;
     let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
 
     for y in 0..h {
         for x in 0..w {
-            let mut luma = (f32::from(gray.get_pixel(x, y).0[0]) / 255.0 + bias).clamp(0.0, 1.0);
+            let idx = y as usize * w_us + x as usize;
+            if let Some(Some(locked_black)) = bg_mask.and_then(|m| m.get(idx)).copied() {
+                let is_fg = if inverted { !locked_black } else { locked_black };
+                if is_fg {
+                    bmp.set_pixel(x, y, true);
+                }
+                continue;
+            }
+            let mut luma = apply_exposure(gray.get_pixel(x, y).0[0], threshold) / 255.0;
             if inverted {
                 luma = 1.0 - luma;
             }
-            // Rotate coordinates by 45 degrees into screen cell space.
             let fx = x as f32;
             let fy = y as f32;
             let u = ((fx + fy) * inv_sqrt2 / cell).rem_euclid(1.0) * 2.0 - 1.0;
@@ -752,7 +953,12 @@ fn halftone_screen(
 }
 
 /// 4×4 Bayer ordered threshold matrix dithering.
-fn bayer_dither(gray: &GrayImage, threshold: u8, inverted: bool) -> LabelBitmap {
+fn bayer_dither(
+    gray: &GrayImage,
+    threshold: u8,
+    inverted: bool,
+    bg_mask: Option<&[Option<bool>]>,
+) -> LabelBitmap {
     const BAYER4: [[u8; 4]; 4] = [
         [0, 8, 2, 10],
         [12, 4, 14, 6],
@@ -760,12 +966,20 @@ fn bayer_dither(gray: &GrayImage, threshold: u8, inverted: bool) -> LabelBitmap 
         [15, 7, 13, 5],
     ];
     let (w, h) = gray.dimensions();
+    let w_us = w as usize;
     let mut bmp = LabelBitmap::new(w, h);
-    let bias = 128.0 - f32::from(threshold);
 
     for y in 0..h {
         for x in 0..w {
-            let luma = (f32::from(gray.get_pixel(x, y).0[0]) + bias).clamp(0.0, 255.0);
+            let idx = y as usize * w_us + x as usize;
+            if let Some(Some(locked_black)) = bg_mask.and_then(|m| m.get(idx)).copied() {
+                let is_fg = if inverted { !locked_black } else { locked_black };
+                if is_fg {
+                    bmp.set_pixel(x, y, true);
+                }
+                continue;
+            }
+            let luma = apply_exposure(gray.get_pixel(x, y).0[0], threshold);
             let mat = (f32::from(BAYER4[(y & 3) as usize][(x & 3) as usize]) + 0.5) * (255.0 / 16.0);
             let is_black = luma < mat;
             let is_fg = if inverted { !is_black } else { is_black };
@@ -1299,7 +1513,7 @@ mod tests {
     fn test_dither_density() {
         // Uniform gray(128) should produce roughly 50% black pixels.
         let img = GrayImage::from_pixel(100, 100, Luma([128u8]));
-        let bmp = floyd_steinberg_dither(&img, 128, false);
+        let bmp = floyd_steinberg_dither(&img, 128, false, None);
         let total = (bmp.width() * bmp.height()) as usize;
         let black: usize = (0..bmp.height())
             .flat_map(|y| (0..bmp.width()).map(move |x| (x, y)))
@@ -1316,7 +1530,7 @@ mod tests {
     #[test]
     fn test_dither_black() {
         let img = GrayImage::from_pixel(20, 20, Luma([0u8]));
-        let bmp = floyd_steinberg_dither(&img, 128, false);
+        let bmp = floyd_steinberg_dither(&img, 128, false, None);
         for y in 0..20 {
             for x in 0..20 {
                 assert!(bmp.get_pixel(x, y), "Pixel ({},{}) should be black", x, y);
@@ -1327,7 +1541,7 @@ mod tests {
     #[test]
     fn test_dither_white() {
         let img = GrayImage::from_pixel(20, 20, Luma([255u8]));
-        let bmp = floyd_steinberg_dither(&img, 128, false);
+        let bmp = floyd_steinberg_dither(&img, 128, false, None);
         for y in 0..20 {
             for x in 0..20 {
                 assert!(!bmp.get_pixel(x, y), "Pixel ({},{}) should be white", x, y);
@@ -1347,16 +1561,36 @@ mod tests {
         };
         // All three shading modes produce balanced midtone ink on 50% gray.
         for d in [
-            density(&atkinson_dither(&mid, 128, false)),
-            density(&halftone_screen(&mid, 128, 4, false)),
-            density(&bayer_dither(&mid, 128, false)),
+            density(&atkinson_dither(&mid, 128, false, None)),
+            density(&halftone_screen(&mid, 128, 4, false, None)),
+            density(&bayer_dither(&mid, 128, false, None)),
         ] {
             assert!((0.30..=0.70).contains(&d), "unexpected midtone density {d}");
         }
         // Raising blackpoint threshold increases black ink density.
-        let low = density(&halftone_screen(&mid, 64, 4, false));
-        let high = density(&halftone_screen(&mid, 200, 4, false));
+        let low = density(&halftone_screen(&mid, 64, 4, false, None));
+        let high = density(&halftone_screen(&mid, 200, 4, false, None));
         assert!(high > low + 0.3, "expected higher threshold to darken: {low} vs {high}");
+
+        // Clean background detection keeps near-white background 100% spotless even at high exposure!
+        let mut with_bg = GrayImage::from_pixel(40, 40, Luma([245u8]));
+        for y in 12..28 {
+            for x in 12..28 {
+                with_bg.put_pixel(x, y, Luma([128u8]));
+            }
+        }
+        for mode in [
+            BinarizeMode::Dither,
+            BinarizeMode::Atkinson,
+            BinarizeMode::Halftone,
+            BinarizeMode::Bayer,
+        ] {
+            let bmp = binarize_gray(&with_bg, mode, Some(210), 4, false, true);
+            assert!(
+                !bmp.get_pixel(0, 0) && !bmp.get_pixel(39, 39) && !bmp.get_pixel(5, 20),
+                "background pixel should remain unshaded in {mode:?}"
+            );
+        }
     }
 
     #[test]

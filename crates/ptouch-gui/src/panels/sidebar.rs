@@ -492,6 +492,7 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
                         .changed()
                     {
                         state.calibration_enabled = false;
+                        state.mark_all_tracks_dirty();
                         state.print_preview.needs_refresh = true;
                     }
                 }

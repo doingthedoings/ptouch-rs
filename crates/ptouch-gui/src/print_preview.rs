@@ -219,7 +219,7 @@ pub fn render_preview_item_with_width(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn render_preview_item_with_margins(
     index: usize,
     summary: String,
@@ -255,6 +255,7 @@ pub fn render_preview_item_with_margins(
     ))
 }
 
+#[allow(dead_code)]
 pub fn preview_item_from_bitmap(
     index: usize,
     summary: String,
@@ -263,8 +264,20 @@ pub fn preview_item_from_bitmap(
     values: Option<BTreeMap<String, String>>,
     track_index: Option<usize>,
 ) -> PreviewJobItem {
+    preview_item_from_bitmap_stretched(index, summary, bitmap, dpi, 1, values, track_index)
+}
+
+pub fn preview_item_from_bitmap_stretched(
+    index: usize,
+    summary: String,
+    bitmap: &ptouch_render::bitmap::LabelBitmap,
+    dpi: u16,
+    stretch_y: u32,
+    values: Option<BTreeMap<String, String>>,
+    track_index: Option<usize>,
+) -> PreviewJobItem {
     let length_mm = bitmap.width() as f32 / dpi as f32 * 25.4;
-    let rgba = bitmap.to_rgba_image();
+    let rgba = bitmap.to_rgba_image_stretched_y(stretch_y);
     let color_image = egui::ColorImage::from_rgba_unmultiplied(
         [rgba.width() as usize, rgba.height() as usize],
         &rgba.into_raw(),
@@ -675,7 +688,13 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                                 .width(148.0)
                                 .show_ui(ui, |ui| {
                                     for &q in choices {
-                                        ui.selectable_value(&mut state.print_quality, q, q_label(q));
+                                        if ui
+                                            .selectable_value(&mut state.print_quality, q, q_label(q))
+                                            .changed()
+                                        {
+                                            state.mark_all_tracks_dirty();
+                                            state.print_preview.needs_refresh = true;
+                                        }
                                     }
                                 })
                                 .response

@@ -1873,6 +1873,10 @@ fn show_object_properties(
                 });
             }
 
+            ui.checkbox(&mut tone.clean_background, "Keep clean white/black background")
+                .on_hover_text(
+                    "Detect solid white or black backgrounds (and pure white/black areas) so dithering and halftone shading never speckle them",
+                );
             ui.checkbox(&mut tone.invert, "Invert black / white")
                 .on_hover_text("Swap printed ink and white tape background for this image");
 

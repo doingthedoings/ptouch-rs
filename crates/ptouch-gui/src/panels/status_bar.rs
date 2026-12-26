@@ -29,7 +29,7 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &mut AppState) {
                 "{}x{} px | {:.1} mm long",
                 bmp.width(),
                 bmp.height(),
-                f64::from(bmp.width()) * 25.4 / f64::from(state.target_dpi())
+                f64::from(bmp.width()) * 25.4 / f64::from(state.preview_render_dpi())
             ));
         } else {
             ui.label("-- x -- px");
