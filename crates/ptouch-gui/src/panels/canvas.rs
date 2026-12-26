@@ -752,7 +752,13 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                 if let Some(tg) = track_geoms.iter().find(|tg| tg.label_rect.contains(pos)) {
                     let px_per_mm = f64::from(ppm) * f64::from(state.zoom);
                     if px_per_mm > 0.001 {
-                        let x_mm = (f64::from(pos.x - tg.label_rect.left()) / px_per_mm).max(0.0);
+                        let margin_l = if tg.is_active {
+                            state.effective_margins_mm().0
+                        } else {
+                            state.tracks[tg.idx].effective_margins_mm().0
+                        };
+                        let x_mm = (f64::from(pos.x - tg.label_rect.left()) / px_per_mm - margin_l)
+                            .max(0.0);
                         let y_mm = (f64::from(pos.y - tg.label_rect.top()) / px_per_mm).max(0.0);
                         state.last_canvas_pointer_mm = Some((tg.idx, x_mm, y_mm));
                     }
@@ -1970,7 +1976,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                         let mut frame = dragged_frame(
                             &drag,
                             pos - drag.start,
-                            f64::from(state.tape_width_px) * 25.4 / f64::from(dpi),
+                            f64::from(state.active_tape_width_px()) * 25.4 / f64::from(dpi),
                             snap_step,
                             25.4 / f64::from(dpi),
                         );
@@ -2106,9 +2112,11 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                         state.elements = before.elements;
                         state.document_version = before.version;
                     }
+                    let target_margin_l = state.tracks[target_tg.idx].effective_margins_mm().0;
                     let drop_x_mm = quantize_mm(
                         f64::from(release_pos.x - target_tg.label_rect.left())
-                            / drag.pixels_per_mm.max(0.001),
+                            / drag.pixels_per_mm.max(0.001)
+                            - target_margin_l,
                         snap_step,
                     )
                     .max(0.0);
@@ -2313,18 +2321,20 @@ fn editing_geometry(
         && let Some((x, y, w, h)) = state.element_rect_mm(index)
     {
         let ppm = f64::from(state.target_dpi()) / 25.4;
+        let (margin_l_mm, _) = state.effective_margins_mm();
         let tape_width = state
             .preview_bitmap
             .as_ref()
             .map_or(0.0, |b| f64::from(b.width()));
+        let active_tape_h = f64::from(state.active_tape_width_px());
         let screen = |mut x: f64, mut y: f64| {
-            x *= ppm;
+            x = (x + margin_l_mm) * ppm;
             y *= ppm;
             if state.overall_flip_h {
                 x = tape_width - x;
             }
             if state.overall_flip_v {
-                y = f64::from(state.tape_width_px) - y;
+                y = active_tape_h - y;
             }
             origin + egui::vec2(x as f32, y as f32) * state.zoom
         };
@@ -2768,7 +2778,7 @@ fn keyboard_move(ui: &egui::Ui, state: &mut AppState, dpi: u16) {
         let frame = dragged_frame(
             &drag,
             delta,
-            f64::from(state.tape_width_px) * 25.4 / f64::from(dpi),
+            f64::from(state.active_tape_width_px()) * 25.4 / f64::from(dpi),
             Some(0.1),
             25.4 / f64::from(dpi),
         );
