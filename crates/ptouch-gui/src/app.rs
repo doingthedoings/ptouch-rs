@@ -68,23 +68,13 @@ impl PtouchApp {
             .storage
             .and_then(|storage| eframe::get_value(storage, "wifi_address"))
             .flatten();
-        let restore = cc
-            .storage
-            .and_then(|storage| eframe::get_value(storage, "wifi_selected"))
-            .unwrap_or(false);
-        let printer_target =
-            if enable_printer && let Some(ip) = network.or(saved_ip.filter(|_| restore)) {
-                crate::state::PrinterTarget::Network(ip.to_string())
-            } else {
-                crate::state::PrinterTarget::Usb
-            };
+        let session_prefs = crate::session_prefs::SessionPrefs::load(cc.storage);
 
         let shot_capture = std::env::var_os("PTOUCH_GUI_SHOT")
             .filter(|v| !v.is_empty())
             .map(|v| (std::path::PathBuf::from(v), 0u8));
         let mut app = Self {
             state: AppState {
-                printer_target,
                 saved_ip,
                 recent_files: crate::recent_files::RecentFiles::load(cc.storage),
                 calibration_profiles: cc
@@ -105,7 +95,8 @@ impl PtouchApp {
             smoke_frames: smoke_test.then_some(0),
             shot_capture,
         };
-        if app.state.printer_target.is_network() {
+        let auto_poll = session_prefs.apply_to(&mut app.state, enable_printer, network);
+        if auto_poll {
             app.state.request_printer_status();
         }
         if let Some(path) = initial_layout
@@ -377,7 +368,7 @@ impl PtouchApp {
                 #[cfg(any(target_os = "linux", target_os = "macos", test))]
                 PrinterResponse::BluetoothDevices(devices) => {
                     #[cfg(target_os = "linux")]
-                    {
+                    if !self.state.printer_target.is_bluetooth() && !self.state.printer_connected {
                         self.state.status_message = if devices.is_empty() {
                             "No supported Bluetooth printers found. Pair a printer in Bluetooth settings.".into()
                         } else {
@@ -410,8 +401,12 @@ impl PtouchApp {
                             .document_session
                             .is_modified(&self.state.document());
                     let old_dpi = self.state.target_dpi();
+                    let old_preview_dpi = self.state.preview_render_dpi();
                     let old_width_mm = self.state.tape_width_mm;
                     self.state.printer_connected = true;
+                    if !self.state.printer_target.is_network() || self.state.saved_ip.is_some() {
+                        self.state.last_connected_target = Some(self.state.printer_target.clone());
+                    }
                     self.state.preview_status = preview_status;
                     self.state.printer_device = None;
                     self.state.printer_manual_tape = false;
@@ -444,11 +439,16 @@ impl PtouchApp {
                     // Narrow tape can use only part of a full raster line.
                     let old_px = self.state.tape_width_px;
                     self.state.tape_width_px = u32::from(tape_width_px);
+                    let new_preview_dpi = self.state.preview_render_dpi();
+                    self.state
+                        .rescale_zoom_for_dpi(old_preview_dpi, new_preview_dpi);
                     if self.state.tape_width_px != old_px
                         || self.state.target_dpi() != old_dpi
                         || self.state.tape_width_mm != old_width_mm
+                        || new_preview_dpi != old_preview_dpi
                     {
-                        self.state.mark_dirty();
+                        self.state.mark_all_tracks_dirty();
+                        self.state.print_preview.needs_refresh = true;
                     }
                     if initial_blank {
                         self.state.document_session.reset(&self.state.document());
@@ -1245,6 +1245,8 @@ impl eframe::App for PtouchApp {
                 &self.state.printer_target.is_network(),
             );
         }
+        let previous = crate::session_prefs::SessionPrefs::load(Some(&*storage));
+        crate::session_prefs::SessionPrefs::capture(&self.state, Some(&previous)).save(storage);
         eframe::set_value(
             storage,
             "calibration_profiles",

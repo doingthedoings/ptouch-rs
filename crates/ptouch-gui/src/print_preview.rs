@@ -55,7 +55,7 @@ pub struct CsvBatchData {
 }
 
 /// Trailing margin preset for HOST_CUT_MODE printers (PT-E560BT).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MarginPreset {
     /// 14 dots (~2.0 mm @ 180 dpi) — Brother minimum.
     Tight,

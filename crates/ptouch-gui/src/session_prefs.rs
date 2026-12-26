@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+
+//! Persistent printer connection and UI preferences recalled across launches.
+
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+
+use ptouch_core::protocol::{CutMode, PrintQuality};
+
+use crate::print_preview::MarginPreset;
+use crate::state::{AppState, PrinterTarget};
+
+const STORAGE_KEY: &str = "session_prefs";
+
+/// Serializable representation of the last selected/connected printer target.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SavedPrinterTarget {
+    #[default]
+    Usb,
+    Bluetooth {
+        name: String,
+        address: String,
+    },
+    Network(String),
+}
+
+impl SavedPrinterTarget {
+    /// Convert a runtime [`PrinterTarget`] into a persistable target.
+    ///
+    /// Ephemeral USB bus/address locations fall back to automatic USB so a
+    /// replug or reboot never leaves a stale bus number. Wi-Fi targets only
+    /// persist when an IP was explicitly saved.
+    pub fn from_runtime(target: &PrinterTarget, saved_ip: Option<IpAddr>) -> Option<Self> {
+        match target {
+            PrinterTarget::Usb | PrinterTarget::UsbAt(_) => Some(Self::Usb),
+            #[cfg(windows)]
+            PrinterTarget::UsbPrint { .. } => Some(Self::Usb),
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
+            PrinterTarget::Bluetooth { name, address } if !address.trim().is_empty() => {
+                Some(Self::Bluetooth {
+                    name: name.clone(),
+                    address: address.clone(),
+                })
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
+            PrinterTarget::Bluetooth { .. } => None,
+            PrinterTarget::Network(_) => saved_ip.map(|ip| Self::Network(ip.to_string())),
+        }
+    }
+
+    /// Reconstruct a runtime [`PrinterTarget`] for the current platform.
+    pub fn into_runtime(self) -> PrinterTarget {
+        match self {
+            Self::Usb => PrinterTarget::Usb,
+            Self::Network(ip) => PrinterTarget::Network(ip),
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
+            Self::Bluetooth { name, address } if !address.trim().is_empty() => {
+                PrinterTarget::Bluetooth { name, address }
+            }
+            Self::Bluetooth { .. } => PrinterTarget::Usb,
+        }
+    }
+}
+
+/// User preferences remembered between GUI sessions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionPrefs {
+    pub last_printer: SavedPrinterTarget,
+    pub design_dpi: u16,
+    pub print_quality: PrintQuality,
+    pub tape_width_mm: u8,
+    pub auto_cut: bool,
+    pub cut_mode: CutMode,
+    pub margin_preset: MarginPreset,
+    pub custom_margins: bool,
+    pub equal_margins: bool,
+    pub margin_left_mm: f64,
+    pub margin_right_mm: f64,
+    pub font_name: String,
+    pub font_margin: u32,
+    pub format_apply_all: bool,
+    pub snap_enabled: bool,
+    pub snap_increment_mm: f64,
+}
+
+impl Default for SessionPrefs {
+    fn default() -> Self {
+        Self {
+            last_printer: SavedPrinterTarget::Usb,
+            design_dpi: 180,
+            print_quality: PrintQuality::Standard,
+            tape_width_mm: 12,
+            auto_cut: true,
+            cut_mode: CutMode::HalfCutCoil,
+            margin_preset: MarginPreset::Standard,
+            custom_margins: false,
+            equal_margins: true,
+            margin_left_mm: 2.0,
+            margin_right_mm: 2.0,
+            font_name: "DejaVuSans".to_string(),
+            font_margin: 0,
+            format_apply_all: true,
+            snap_enabled: true,
+            snap_increment_mm: 0.1,
+        }
+    }
+}
+
+impl SessionPrefs {
+    /// Load saved session preferences from eframe storage, migrating legacy
+    /// Wi-Fi keys if `session_prefs` has not been written yet.
+    pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
+        let Some(storage) = storage else {
+            return Self::default();
+        };
+        if let Some(prefs) = eframe::get_value::<Self>(storage, STORAGE_KEY) {
+            return prefs.sanitized();
+        }
+        let mut prefs = Self::default();
+        let saved_ip: Option<IpAddr> = eframe::get_value(storage, "wifi_address").flatten();
+        let wifi_selected: bool = eframe::get_value(storage, "wifi_selected").unwrap_or(false);
+        if wifi_selected && let Some(ip) = saved_ip {
+            prefs.last_printer = SavedPrinterTarget::Network(ip.to_string());
+        }
+        prefs
+    }
+
+    /// Snapshot current application settings into a [`SessionPrefs`] value.
+    ///
+    /// When running offline (`printer_cmd_tx.is_none()`), preserves the
+    /// previously saved `last_printer` instead of overwriting it with USB.
+    pub fn capture(state: &AppState, previous: Option<&Self>) -> Self {
+        let last_printer = if state.printer_cmd_tx.is_some() {
+            let preferred = state
+                .last_connected_target
+                .as_ref()
+                .unwrap_or(&state.printer_target);
+            SavedPrinterTarget::from_runtime(preferred, state.saved_ip)
+                .or_else(|| {
+                    SavedPrinterTarget::from_runtime(&state.printer_target, state.saved_ip)
+                })
+                .or_else(|| previous.map(|p| p.last_printer.clone()))
+                .unwrap_or_default()
+        } else {
+            previous
+                .map(|p| p.last_printer.clone())
+                .unwrap_or_default()
+        };
+        Self {
+            last_printer,
+            design_dpi: state.design_dpi,
+            print_quality: state.print_quality,
+            tape_width_mm: state.tape_width_mm,
+            auto_cut: state.auto_cut,
+            cut_mode: state.print_preview.cut_mode,
+            margin_preset: state.print_preview.margin,
+            custom_margins: state.custom_margins,
+            equal_margins: state.equal_margins,
+            margin_left_mm: state.margin_left_mm,
+            margin_right_mm: state.margin_right_mm,
+            font_name: state.font_name.clone(),
+            font_margin: state.font_margin,
+            format_apply_all: state.format_apply_all,
+            snap_enabled: state.snap_enabled,
+            snap_increment_mm: state.snap_increment_mm,
+        }
+        .sanitized()
+    }
+
+    pub fn save(&self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, STORAGE_KEY, self);
+    }
+
+    /// Clamp numeric values and validate DPI/tape fields so corrupted storage
+    /// can never break startup geometry.
+    pub fn sanitized(mut self) -> Self {
+        if !matches!(self.design_dpi, 180 | 360) {
+            self.design_dpi = 180;
+        }
+        if ptouch_core::tape::find_tape(self.tape_width_mm, self.design_dpi).is_none() {
+            self.tape_width_mm = 12;
+        }
+        if !self.margin_left_mm.is_finite() {
+            self.margin_left_mm = 2.0;
+        }
+        self.margin_left_mm = self.margin_left_mm.clamp(0.0, 100.0);
+        if !self.margin_right_mm.is_finite() {
+            self.margin_right_mm = self.margin_left_mm;
+        }
+        self.margin_right_mm = if self.equal_margins {
+            self.margin_left_mm
+        } else {
+            self.margin_right_mm.clamp(0.0, 100.0)
+        };
+        if !self.snap_increment_mm.is_finite() {
+            self.snap_increment_mm = 0.1;
+        }
+        self.snap_increment_mm = self.snap_increment_mm.clamp(0.05, 25.0);
+        self.font_margin = self.font_margin.min(64);
+        self
+    }
+
+    /// Apply loaded preferences to a freshly initialized [`AppState`].
+    ///
+    /// Returns `true` when the startup target should be polled immediately
+    /// (Bluetooth or Network).
+    pub fn apply_to(
+        &self,
+        state: &mut AppState,
+        enable_printer: bool,
+        cli_network: Option<IpAddr>,
+    ) -> bool {
+        let prefs = self.clone().sanitized();
+
+        state.design_dpi = prefs.design_dpi;
+        state.print_quality = prefs.print_quality;
+        state.tape_width_mm = prefs.tape_width_mm;
+        state.update_tape_pixels();
+        state.print_preview.cut_mode = prefs.cut_mode;
+        state.print_preview.margin = prefs.margin_preset;
+        state.custom_margins = prefs.custom_margins;
+        state.equal_margins = prefs.equal_margins;
+        state.margin_left_mm = prefs.margin_left_mm;
+        state.margin_right_mm = prefs.margin_right_mm;
+        state.font_margin = prefs.font_margin;
+        state.format_apply_all = prefs.format_apply_all;
+        state.snap_enabled = prefs.snap_enabled;
+        state.snap_increment_mm = prefs.snap_increment_mm;
+        state.zoom_fit = true;
+
+        if !prefs.font_name.is_empty()
+            && (state.available_fonts.is_empty()
+                || state
+                    .available_fonts
+                    .iter()
+                    .any(|f| f == &prefs.font_name))
+        {
+            state.font_name = prefs.font_name;
+        }
+
+        // Mirror margin preferences onto the initial blank track so track 0
+        // and AppState start in sync.
+        state.ensure_tracks_nonempty();
+        if let Some(track) = state.tracks.get_mut(0) {
+            track.custom_margins = state.custom_margins;
+            track.equal_margins = state.equal_margins;
+            track.margin_left_mm = state.margin_left_mm;
+            track.margin_right_mm = state.margin_right_mm;
+        }
+
+        let mut auto_poll = false;
+        if enable_printer {
+            let target = if let Some(ip) = cli_network {
+                PrinterTarget::Network(ip.to_string())
+            } else {
+                prefs.last_printer.clone().into_runtime()
+            };
+            if cli_network.is_none() {
+                state.last_connected_target = Some(target.clone());
+            }
+            if target.is_bluetooth() {
+                state.bluetooth_targets = vec![target.clone()];
+                state.auto_cut = false;
+                state.printer_status = Some("Connecting...".to_string());
+                auto_poll = true;
+            } else if target.is_network() {
+                state.auto_cut = prefs.auto_cut;
+                auto_poll = true;
+            } else {
+                state.auto_cut = prefs.auto_cut;
+            }
+            state.printer_target = target;
+        } else {
+            state.auto_cut = prefs.auto_cut;
+        }
+
+        // Keep the fresh startup document marked unmodified so closing an
+        // untouched window does not prompt to save.
+        state.document_session.reset(&state.document());
+        state.mark_all_tracks_dirty();
+        auto_poll
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+
+    #[derive(Default)]
+    struct MemStorage(HashMap<String, String>);
+
+    impl eframe::Storage for MemStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn round_trip_persists_bluetooth_target_dpi_margins_and_ui_settings() {
+        let mut storage = MemStorage::default();
+        let (tx, _rx) = mpsc::channel();
+        let bt = PrinterTarget::Bluetooth {
+            name: "PT-E560BT_4402".into(),
+            address: "20:70:6A:20:00:00".into(),
+        };
+
+        let mut state = AppState {
+            printer_cmd_tx: Some(tx),
+            printer_target: bt.clone(),
+            last_connected_target: Some(bt.clone()),
+            design_dpi: 360,
+            print_quality: PrintQuality::HighRes,
+            tape_width_mm: 24,
+            custom_margins: true,
+            equal_margins: false,
+            margin_left_mm: 3.5,
+            margin_right_mm: 5.0,
+            font_name: "DejaVuSans".into(),
+            format_apply_all: false,
+            snap_enabled: true,
+            snap_increment_mm: 0.5,
+            ..Default::default()
+        };
+        state.print_preview.cut_mode = CutMode::FullCutEach;
+        state.print_preview.margin = MarginPreset::Tight;
+
+        let captured = SessionPrefs::capture(&state, None);
+        captured.save(&mut storage);
+
+        let loaded = SessionPrefs::load(Some(&storage));
+        assert_eq!(loaded, captured);
+
+        let mut restored = AppState {
+            available_fonts: vec!["DejaVuSans".into()],
+            ..Default::default()
+        };
+        let auto_poll = loaded.apply_to(&mut restored, true, None);
+        assert!(auto_poll);
+        assert_eq!(restored.printer_target, bt);
+        assert_eq!(restored.bluetooth_targets, vec![bt]);
+        assert_eq!(restored.design_dpi, 360);
+        assert_eq!(restored.print_quality, PrintQuality::HighRes);
+        assert_eq!(restored.tape_width_mm, 24);
+        assert!(restored.custom_margins);
+        assert!(!restored.equal_margins);
+        assert!((restored.margin_left_mm - 3.5).abs() < 1e-9);
+        assert!((restored.margin_right_mm - 5.0).abs() < 1e-9);
+        assert!(restored.tracks[0].custom_margins);
+        assert!((restored.tracks[0].margin_left_mm - 3.5).abs() < 1e-9);
+        assert_eq!(restored.print_preview.cut_mode, CutMode::FullCutEach);
+        assert_eq!(restored.print_preview.margin, MarginPreset::Tight);
+        assert!(!restored.format_apply_all);
+        assert!((restored.snap_increment_mm - 0.5).abs() < 1e-9);
+        assert!(restored.zoom_fit);
+        assert!(!restored.document_session.is_modified(&restored.document()));
+    }
+
+    #[test]
+    fn offline_save_preserves_previously_saved_bluetooth_printer() {
+        let previous = SessionPrefs {
+            last_printer: SavedPrinterTarget::Bluetooth {
+                name: "PT-E560BT_4402".into(),
+                address: "20:70:6A:20:00:00".into(),
+            },
+            ..Default::default()
+        };
+        let offline_state = AppState {
+            printer_cmd_tx: None,
+            printer_target: PrinterTarget::Usb,
+            design_dpi: 360,
+            ..Default::default()
+        };
+        let captured = SessionPrefs::capture(&offline_state, Some(&previous));
+        assert_eq!(captured.last_printer, previous.last_printer);
+        assert_eq!(captured.design_dpi, 360);
+    }
+
+    #[test]
+    fn migrates_legacy_wifi_storage_and_sanitizes_invalid_values() {
+        let mut storage = MemStorage::default();
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        eframe::set_value(&mut storage, "wifi_address", &Some(ip));
+        eframe::set_value(&mut storage, "wifi_selected", &true);
+
+        let migrated = SessionPrefs::load(Some(&storage));
+        assert_eq!(
+            migrated.last_printer,
+            SavedPrinterTarget::Network("192.0.2.10".into())
+        );
+
+        let bad = SessionPrefs {
+            design_dpi: 999,
+            tape_width_mm: 250,
+            margin_left_mm: f64::NAN,
+            margin_right_mm: -5.0,
+            equal_margins: false,
+            snap_increment_mm: 0.0,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(bad.design_dpi, 180);
+        assert_eq!(bad.tape_width_mm, 12);
+        assert_eq!(bad.margin_left_mm, 2.0);
+        assert_eq!(bad.margin_right_mm, 0.0);
+        assert_eq!(bad.snap_increment_mm, 0.05);
+    }
+
+    #[test]
+    fn dpi_rescaling_preserves_physical_zoom_scale_when_not_auto_fit() {
+        let mut state = AppState {
+            design_dpi: 180,
+            zoom_fit: false,
+            zoom: 4.0,
+            ..Default::default()
+        };
+        state.set_design_dpi(360);
+        assert!((state.zoom - 2.0).abs() < 1e-6);
+
+        state.set_design_dpi(180);
+        assert!((state.zoom - 4.0).abs() < 1e-6);
+
+        // When zoom_fit is active, DPI changes leave zoom_fit enabled so the
+        // canvas keeps auto-fitting to the viewport.
+        state.zoom_fit = true;
+        state.zoom = 3.0;
+        state.set_design_dpi(360);
+        assert!(state.zoom_fit);
+        assert!((state.zoom - 3.0).abs() < 1e-6);
+    }
+}

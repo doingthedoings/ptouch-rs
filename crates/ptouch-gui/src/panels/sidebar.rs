@@ -145,6 +145,10 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
             .on_hover_text(state.printer_target.label());
     });
     if state.printer_target != old_target {
+        let old_preview_dpi = state.preview_render_dpi();
+        if !state.printer_target.is_network() {
+            state.last_connected_target = Some(state.printer_target.clone());
+        }
         state.calibration_enabled = false;
         state.printer_connected = false;
         state.preview_status = None;
@@ -152,7 +156,9 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
         state.print_quality = PrintQuality::Standard;
         state.preview_uses_printer = false;
         state.update_tape_pixels();
+        state.rescale_zoom_for_dpi(old_preview_dpi, state.preview_render_dpi());
         state.mark_all_tracks_dirty();
+        state.print_preview.needs_refresh = true;
         state.printer_model = None;
         state.printer_device = None;
         state.printer_manual_tape = false;
@@ -420,9 +426,12 @@ fn show_tape_section(ui: &mut egui::Ui, state: &mut AppState) {
         && state.preview_uses_printer
         && ui.button("Use design DPI").clicked()
     {
+        let old_preview_dpi = state.preview_render_dpi();
         state.preview_uses_printer = false;
         state.update_tape_pixels();
-        state.mark_dirty();
+        state.rescale_zoom_for_dpi(old_preview_dpi, state.preview_render_dpi());
+        state.mark_all_tracks_dirty();
+        state.print_preview.needs_refresh = true;
     }
 }
 
@@ -487,11 +496,13 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
             .selected_text(quality_label(state.print_quality))
             .show_ui(ui, |ui| {
                 for &q in options {
+                    let old_preview_dpi = state.preview_render_dpi();
                     if ui
                         .selectable_value(&mut state.print_quality, q, quality_label(q))
                         .changed()
                     {
                         state.calibration_enabled = false;
+                        state.rescale_zoom_for_dpi(old_preview_dpi, state.preview_render_dpi());
                         state.mark_all_tracks_dirty();
                         state.print_preview.needs_refresh = true;
                     }

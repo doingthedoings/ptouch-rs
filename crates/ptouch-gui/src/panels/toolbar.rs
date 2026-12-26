@@ -324,9 +324,14 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
             } else {
                 state.tape_width_mm.to_string()
             };
+            let dpi_label = if state.is_high_res_180x360() {
+                "180×360 DPI".to_string()
+            } else {
+                format!("{} DPI", state.target_dpi())
+            };
             (
                 crate::theme::SUCCESS,
-                format!("   {model} · {w_str}mm · {} DPI", state.target_dpi()),
+                format!("   {model} · {w_str}mm · {dpi_label}"),
                 "Printer connected — click to expand or collapse connection controls in the sidebar",
             )
         } else if state.connecting {
@@ -739,12 +744,14 @@ pub(crate) fn apply_layout(state: &mut AppState, document: LabelDocument) -> Res
             document.tape_width_mm
         ));
     }
+    let old_preview_dpi = state.preview_render_dpi();
     state.document_version = document.version;
     state.design_dpi = document.dpi;
     if !state.printer_connected {
         state.preview_uses_printer = false;
     }
     state.apply_layout_tape(document.tape_width_mm);
+    state.rescale_zoom_for_dpi(old_preview_dpi, state.preview_render_dpi());
     state.font_name = document.font_name;
     state.font_margin = document.font_margin;
     state.overall_flip_h = document.flip_h;

@@ -185,6 +185,12 @@ pub fn import_lbx_path(state: &mut AppState, path: &Path) -> Result<(), String> 
 }
 
 pub fn new_document(state: &mut AppState) {
+    let saved_margins = (
+        state.custom_margins,
+        state.equal_margins,
+        state.margin_left_mm,
+        state.margin_right_mm,
+    );
     let document = LabelDocument {
         version: DEFAULT_DOCUMENT_VERSION,
         tape_width_mm: state.tape_width_mm,
@@ -197,6 +203,17 @@ pub fn new_document(state: &mut AppState) {
     };
     state.restore_document(document);
     state.reset_tracks_from_single_doc();
+    state.custom_margins = saved_margins.0;
+    state.equal_margins = saved_margins.1;
+    state.margin_left_mm = saved_margins.2;
+    state.margin_right_mm = saved_margins.3;
+    if let Some(track) = state.tracks.get_mut(0) {
+        track.custom_margins = saved_margins.0;
+        track.equal_margins = saved_margins.1;
+        track.margin_left_mm = saved_margins.2;
+        track.margin_right_mm = saved_margins.3;
+    }
+    state.zoom_fit = true;
     state.file_view_generation = state.file_view_generation.wrapping_add(1);
     state.select_canvas_target(None);
     state.selection.clear();

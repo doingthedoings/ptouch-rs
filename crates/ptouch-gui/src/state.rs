@@ -296,6 +296,8 @@ pub struct AppState {
     pub printer_needs_check: bool,
     /// Target selected for polling and printing.
     pub printer_target: PrinterTarget,
+    /// Last successfully connected (or explicitly selected) printer target for auto-reconnect.
+    pub last_connected_target: Option<PrinterTarget>,
     pub saved_ip: Option<std::net::IpAddr>,
     pub network_dialog: Option<crate::panels::toolbar::NetworkForm>,
     pub last_network_job: ptouch_core::network::NetworkJob,
@@ -435,6 +437,7 @@ impl Default for AppState {
             printer_media_error: None,
             printer_needs_check: false,
             printer_target: PrinterTarget::Usb,
+            last_connected_target: None,
             saved_ip: None,
             network_dialog: None,
             last_network_job: Default::default(),
@@ -1150,16 +1153,30 @@ impl AppState {
         }
     }
 
+    /// Keep the visual on-screen physical scale stable when preview DPI changes
+    /// (e.g. toggling 180↔360 DPI or 180×360 High-Res mode while `zoom_fit` is off).
+    pub fn rescale_zoom_for_dpi(&mut self, old_dpi: u16, new_dpi: u16) {
+        if !self.zoom_fit && old_dpi > 0 && new_dpi > 0 && old_dpi != new_dpi {
+            let factor = f32::from(old_dpi) / f32::from(new_dpi);
+            self.zoom = (self.zoom * factor).clamp(0.001, 20.0);
+        }
+    }
+
     pub fn set_design_dpi(&mut self, dpi: u16) {
         if self.design_dpi == dpi {
             return;
         }
+        let old_preview_dpi = self.preview_render_dpi();
         self.design_dpi = dpi;
         if !self.printer_connected {
             self.preview_uses_printer = false;
             self.update_tape_pixels();
         }
+        let new_preview_dpi = self.preview_render_dpi();
+        self.rescale_zoom_for_dpi(old_preview_dpi, new_preview_dpi);
         self.mark_dirty();
+        self.mark_all_tracks_dirty();
+        self.print_preview.needs_refresh = true;
     }
 
     pub fn document(&self) -> LabelDocument {
@@ -2023,7 +2040,12 @@ impl AppState {
         let id = self.next_track_id.max(1);
         self.next_track_id = id + 1;
         let name = format!("Label {}", self.tracks.len() + 1);
-        self.tracks.push(crate::tracks::LabelTrack::new(id, name));
+        let mut track = crate::tracks::LabelTrack::new(id, name);
+        track.custom_margins = self.custom_margins;
+        track.equal_margins = self.equal_margins;
+        track.margin_left_mm = self.margin_left_mm;
+        track.margin_right_mm = self.margin_right_mm;
+        self.tracks.push(track);
         let new_idx = self.tracks.len() - 1;
         self.activate_track(new_idx);
         self.status_message = format!("Added {}", self.tracks[new_idx].name);
@@ -2613,7 +2635,9 @@ impl AppState {
             && self.document_session.current_path().is_none()
             && !self.document_session.is_modified(&self.document());
         let old_geometry = (self.target_dpi(), self.tape_width_mm, self.tape_width_px);
+        let old_preview_dpi = self.preview_render_dpi();
         self.printer_connected = true;
+        self.last_connected_target = Some(self.printer_target.clone());
         self.preview_status = None;
         self.preview_uses_printer = true;
         self.connecting = false;
@@ -2641,8 +2665,13 @@ impl AppState {
             }
         }));
         self.update_tape_pixels();
-        if old_geometry != (self.target_dpi(), self.tape_width_mm, self.tape_width_px) {
-            self.mark_dirty();
+        let new_preview_dpi = self.preview_render_dpi();
+        self.rescale_zoom_for_dpi(old_preview_dpi, new_preview_dpi);
+        if old_geometry != (self.target_dpi(), self.tape_width_mm, self.tape_width_px)
+            || new_preview_dpi != old_preview_dpi
+        {
+            self.mark_all_tracks_dirty();
+            self.print_preview.needs_refresh = true;
         }
         if initial_blank {
             self.document_session.reset(&self.document());

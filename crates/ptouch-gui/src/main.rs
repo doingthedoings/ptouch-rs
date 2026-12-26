@@ -40,6 +40,7 @@ mod selection;
 mod selection_canvas;
 #[cfg(test)]
 mod selection_tests;
+mod session_prefs;
 mod startup;
 mod state;
 mod symbols;
