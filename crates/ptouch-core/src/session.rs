@@ -179,8 +179,12 @@ impl<T: Transport> PrinterSession<T> {
         // Flush any stale data from previous sessions
         self.flush_input()?;
 
-        // Send the init command (100 zeros + ESC @)
+        // Send the init command (200 zeros + ESC @ on E560BT per manual §2.1;
+        // 100 zeros + ESC @ on legacy raster devices).
         match self.profile.dialect {
+            Dialect::Raster if self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE) => {
+                self.send(&protocol::cmd_init_e560bt())?;
+            }
             Dialect::Raster => self.send(&protocol::cmd_init())?,
             Dialect::P300Bt => self.send(&p300bt::cmd_init())?,
         }
@@ -201,10 +205,14 @@ impl<T: Transport> PrinterSession<T> {
             self.prepared_width_mm = Some(status.media_width);
         }
 
+        // HOST_CUT_MODE (PT-E560BT) sends `ESC i ! 00` right after `ESC i a 01`
+        // at the start of each page (manual §2.1 & §2.2.3), after all `ESC i S`
+        // preflight queries complete.
         if self
             .profile
             .flags
             .contains(DeviceFlags::AUTO_STATUS_NOTIFICATION)
+            && !self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
         {
             // Enable the phase changes used by the post-print readiness handshake.
             self.send(&protocol::cmd_auto_status_notification(true))?;
@@ -685,14 +693,21 @@ impl<T: Transport> PrinterSession<T> {
             })
             .collect();
         let non_blank_lines = job.iter().filter(|c| c.first() == Some(&0x47)).count();
+        let feed_dpi = if self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
+            && effective_opts.quality == protocol::PrintQuality::HighRes
+        {
+            u32::from(self.profile.dpi) * 2
+        } else {
+            u32::from(self.profile.dpi)
+        };
         info!(
-            "Print job: model={}, tape={}mm, input_lines={}, non_blank={}, length={:.2}mm, dpi={}, quality={:?}, cut={:?}, chain={}, next_page={}, wire_bytes={}, headers=[{}], final={:02x?}",
+            "Print job: model={}, tape={}mm, input_lines={}, non_blank={}, length={:.2}mm, feed_dpi={}, quality={:?}, cut={:?}, chain={}, next_page={}, wire_bytes={}, headers=[{}], final={:02x?}",
             self.profile.name,
             effective_opts.media_width,
             lines.len(),
             non_blank_lines,
-            lines.len() as f64 * 25.4 / f64::from(self.profile.dpi),
-            self.profile.dpi,
+            lines.len() as f64 * 25.4 / f64::from(feed_dpi),
+            feed_dpi,
             effective_opts.quality,
             effective_opts.cut_mode,
             chained,
@@ -720,6 +735,16 @@ impl<T: Transport> PrinterSession<T> {
             self.initialized = false;
         } else {
             self.next_page = chained;
+            // Per Brother PT-E560BT Raster Reference §2.2.3 (item 17) & §5,
+            // reset the dynamic command mode back to default (`ESC i a FF`)
+            // after the final page finishes so subsequent connections start
+            // from the same clean state as power-on.
+            if !chained && self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE) {
+                match self.send(&protocol::cmd_reset_command_mode()) {
+                    Ok(()) => info!("Sent ESC i a FF (reset dynamic command mode to default)"),
+                    Err(err) => warn!("Post-job ESC i a FF reset skipped: {err}"),
+                }
+            }
         }
         result
     }
@@ -779,11 +804,69 @@ impl<T: Transport> PrinterSession<T> {
     }
 
     fn send_job(&self, job: Vec<Vec<u8>>) -> Result<()> {
+        // On Bluetooth RFCOMM (`SOCK_STREAM`) for PT-E560BT, sending 800+ tiny
+        // 1..10-byte `send()` calls floods the printer's embedded SPP controller
+        // with fragmented frames (~4 KB/s). Coalesce consecutive raster lines
+        // into <= 256-byte frames while keeping control headers and the final
+        // page command (`0x0C`/`0x1A`) as distinct writes.
+        let coalesce_bt_raster = self.profile.bluetooth
+            && self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE);
+        const BT_RASTER_FRAME_BYTES: usize = 256;
+
+        let frames: Vec<(Vec<u8>, usize)> = if coalesce_bt_raster {
+            let mut out: Vec<(Vec<u8>, usize)> = Vec::with_capacity(job.len() / 16 + 16);
+            let mut pending_buf: Vec<u8> = Vec::with_capacity(BT_RASTER_FRAME_BYTES);
+            let mut pending_lines: usize = 0;
+            for chunk in job {
+                let is_raster = chunk.first() == Some(&0x47) || chunk == [0x5a];
+                if is_raster {
+                    if !pending_buf.is_empty()
+                        && pending_buf.len() + chunk.len() > BT_RASTER_FRAME_BYTES
+                    {
+                        out.push((
+                            std::mem::replace(
+                                &mut pending_buf,
+                                Vec::with_capacity(BT_RASTER_FRAME_BYTES),
+                            ),
+                            pending_lines,
+                        ));
+                        pending_lines = 0;
+                    }
+                    pending_buf.extend_from_slice(&chunk);
+                    pending_lines += 1;
+                } else {
+                    if !pending_buf.is_empty() {
+                        out.push((
+                            std::mem::replace(
+                                &mut pending_buf,
+                                Vec::with_capacity(BT_RASTER_FRAME_BYTES),
+                            ),
+                            pending_lines,
+                        ));
+                        pending_lines = 0;
+                    }
+                    out.push((chunk, 0));
+                }
+            }
+            if !pending_buf.is_empty() {
+                out.push((pending_buf, pending_lines));
+            }
+            out
+        } else {
+            job.into_iter()
+                .map(|chunk| {
+                    let lines = usize::from(chunk.first() == Some(&0x47) || chunk == [0x5a]);
+                    (chunk, lines)
+                })
+                .collect()
+        };
+
         let start = Instant::now();
-        let total_chunks = job.len();
+        let total_chunks = frames.len();
         let mut sent_bytes = 0usize;
         let mut sent_lines = 0usize;
-        for (index, chunk) in job.into_iter().enumerate() {
+        let mut next_progress_lines = 256usize;
+        for (index, (chunk, chunk_lines)) in frames.into_iter().enumerate() {
             self.cancellation.check()?;
             let remaining = self
                 .job_timeout
@@ -797,12 +880,13 @@ impl<T: Transport> PrinterSession<T> {
             let command_started = Instant::now();
             if let Err(error) = self.transport.send(&chunk, remaining.min(transfer_timeout)) {
                 warn!(
-                    "Print transfer stopped at command {}/{}, after {} raster lines and {} bytes ({:.3}s elapsed, chunk={:02x?}): {}",
+                    "Print transfer stopped at frame {}/{}, after {} raster lines and {} bytes ({:.3}s elapsed, frame_len={}, head={:02x?}): {}",
                     index + 1,
                     total_chunks,
                     sent_lines,
                     sent_bytes,
                     start.elapsed().as_secs_f64(),
+                    chunk.len(),
                     &chunk[..chunk.len().min(20)],
                     error
                 );
@@ -840,7 +924,7 @@ impl<T: Transport> PrinterSession<T> {
             }
             if command_started.elapsed() >= Duration::from_millis(250) {
                 info!(
-                    "Command {}/{} resumed after {:.3}s flow control (sent {} lines, {} bytes)",
+                    "Frame {}/{} resumed after {:.3}s flow control (sent {} lines, {} bytes)",
                     index + 1,
                     total_chunks,
                     command_started.elapsed().as_secs_f64(),
@@ -849,20 +933,21 @@ impl<T: Transport> PrinterSession<T> {
                 );
             }
             sent_bytes += chunk.len();
-            if chunk.first() == Some(&0x47) || chunk == [0x5a] {
-                sent_lines += 1;
-                if sent_lines.is_multiple_of(256) {
-                    info!(
-                        "Sent {} raster lines, {} bytes ({:.3}s)",
-                        sent_lines,
-                        sent_bytes,
-                        start.elapsed().as_secs_f64()
-                    );
+            sent_lines += chunk_lines;
+            if sent_lines >= next_progress_lines {
+                info!(
+                    "Sent {} raster lines, {} bytes ({:.3}s)",
+                    sent_lines,
+                    sent_bytes,
+                    start.elapsed().as_secs_f64()
+                );
+                while next_progress_lines <= sent_lines {
+                    next_progress_lines += 256;
                 }
             }
         }
         info!(
-            "Sent all {} commands, {} raster lines, {} bytes in {:.3}s; awaiting device status",
+            "Sent all {} frames, {} raster lines, {} bytes in {:.3}s; awaiting device status",
             total_chunks,
             sent_lines,
             sent_bytes,
@@ -3070,11 +3155,17 @@ mod tests {
             .unwrap();
         assert!(!session.is_mid_chain());
         let page2_sent: Vec<Vec<u8>> = session.transport.writes.borrow_mut().drain(..).collect();
-        assert_eq!(page2_sent.last().unwrap(), &vec![0x1A]);
+        // Final page sends 0x1A, waits for completion, then resets dynamic
+        // command mode (`ESC i a FF`) per Brother E560BT manual §2.2.3 item 17.
+        assert_eq!(page2_sent.last().unwrap(), &vec![0x1B, 0x69, 0x61, 0xFF]);
+        assert_eq!(page2_sent[page2_sent.len() - 2], vec![0x1A]);
         assert!(page2_sent.iter().any(|c| c.starts_with(&[0x1B, 0x69, 0x7A]) && c[11] == 2));
         assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x4D, 0x40]));
         assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x41, 0x01]));
         assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x4B, 0x0C]));
+        assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x70, 0x01]));
+        assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x4C, 0x00, 0x01, 0x01]));
+        assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x43, 0x01, 0xFF, 0xFF, 0xFF]));
         assert!(session.transport.reads.borrow().is_empty());
     }
 
@@ -3203,8 +3294,61 @@ mod tests {
             );
         }
         // Both standalone pages must emit byte-identical commands (same n9=2,
-        // same M=0x40, same ESC i d 28 00, same 0x1A finalize).
+        // same M=0x40, same ESC i d 28 00, same 0x1A finalize + ESC i a FF).
         assert_eq!(pages[0], pages[1]);
-        assert_eq!(pages[0].last().unwrap(), &vec![0x1A]);
+        assert_eq!(pages[0].last().unwrap(), &vec![0x1B, 0x69, 0x61, 0xFF]);
+        assert_eq!(pages[0][pages[0].len() - 2], vec![0x1A]);
+    }
+
+    #[test]
+    fn e560bt_bluetooth_coalesces_raster_lines_and_uses_200_byte_invalidate() {
+        let mut session = PrinterSession::new(
+            ScriptedTransport::new(),
+            ModelProfile::e560bt_bluetooth(),
+        );
+        let mut init_reply = [0u8; STATUS_PACKET_SIZE];
+        init_reply[..5].copy_from_slice(&[0x80, 0x20, 0x42, 0x30, 0x7f]);
+        init_reply[10] = 24;
+        init_reply[11] = 1;
+        session.transport.status_reply.set(Some(init_reply));
+        session.init().unwrap();
+        let init_writes: Vec<Vec<u8>> = session.transport.writes.borrow_mut().drain(..).collect();
+        // 200 zero bytes + ESC @ = 202 bytes; no premature ESC i ! 00 during init.
+        assert_eq!(init_writes[0].len(), 202);
+        assert!(init_writes[0][..200].iter().all(|&b| b == 0));
+        assert_eq!(&init_writes[0][200..], &[0x1B, 0x40]);
+        assert!(!init_writes.contains(&vec![0x1B, 0x69, 0x21, 0x00]));
+
+        let phase_packet = |status_type: u8, phase_type: u8| {
+            let mut pkt = init_reply;
+            pkt[18] = status_type;
+            pkt[19] = phase_type;
+            pkt.to_vec()
+        };
+        session.transport.reads.borrow_mut().extend([
+            phase_packet(6, 1),
+            phase_packet(1, 0),
+            phase_packet(6, 0),
+        ]);
+        // 200 non-blank raster lines (~5 bytes each in TIFF RLE = ~1000 bytes)
+        // must coalesce into far fewer than 200 RFCOMM writes (<= 256 B each).
+        let lines = vec![vec![0xFF; 16]; 200];
+        session
+            .print_raster(
+                &lines,
+                false,
+                false,
+                false,
+                false,
+                protocol::PrintQuality::HighRes,
+            )
+            .unwrap();
+        let writes: Vec<Vec<u8>> = session.transport.writes.borrow_mut().drain(..).collect();
+        assert!(
+            writes.len() < 30,
+            "expected coalesced RFCOMM frames, got {} writes",
+            writes.len()
+        );
+        assert!(writes.iter().all(|w| w.len() <= 256));
     }
 }

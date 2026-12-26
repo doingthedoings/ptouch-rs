@@ -44,6 +44,40 @@ pub fn cmd_init() -> Vec<u8> {
     buf
 }
 
+/// Construct the 200-byte invalidate + initialize sequence required by the
+/// Brother PT-E310BT / E510 / E560BT Raster Command Reference (§2.1 & §5).
+pub fn cmd_init_e560bt() -> Vec<u8> {
+    let mut buf = vec![0u8; 200];
+    buf.push(0x1B); // ESC
+    buf.push(0x40); // @
+    buf
+}
+
+/// Reset the dynamic command mode back to default (`ESC i a 0xFF`), sent at
+/// the end of a PT-E560BT job per Brother Raster Command Reference §2.2.3
+/// (item 17) & §5 (`ESC i a`).
+pub fn cmd_reset_command_mode() -> Vec<u8> {
+    vec![0x1B, 0x69, 0x61, 0xFF]
+}
+
+/// Disable concurrent printing (`ESC i p 0x01`, buffered printing mode) per
+/// Brother PT-E560BT Raster Command Reference §2.1 & §5 (`ESC i p`).
+pub fn cmd_buffered_printing() -> Vec<u8> {
+    vec![0x1B, 0x69, 0x70, 0x01]
+}
+
+/// Specify monochrome print line control (`ESC i L 00 01 01`) per Brother
+/// PT-E560BT Raster Command Reference §2.1 & §5 (`ESC i L`).
+pub fn cmd_print_line_control_mono() -> Vec<u8> {
+    vec![0x1B, 0x69, 0x4C, 0x00, 0x01, 0x01]
+}
+
+/// Specify black monochrome color information (`ESC i C 01 FF FF FF`) per
+/// Brother PT-E560BT Raster Command Reference §2.1 & §5 (`ESC i C`).
+pub fn cmd_color_black() -> Vec<u8> {
+    vec![0x1B, 0x69, 0x43, 0x01, 0xFF, 0xFF, 0xFF]
+}
+
 /// Construct the status request command.
 ///
 /// Sends ESC i S to request a 32-byte status packet from the printer.
@@ -450,7 +484,7 @@ pub(crate) fn build_print_page(
     let mut job: Vec<Vec<u8>> = Vec::with_capacity(selected.len() * repeat + 8);
 
     job.push(cmd_raster_start(flags));
-    if flags.contains(DeviceFlags::P710BT_RASTER) {
+    if flags.contains(DeviceFlags::P710BT_RASTER) || flags.contains(DeviceFlags::HOST_CUT_MODE) {
         job.push(cmd_auto_status_notification(true));
     }
 
@@ -527,10 +561,14 @@ pub(crate) fn build_print_page(
             | ((quality == PrintQuality::Draft) as u8);
         job.push(vec![0x1b, 0x69, 0x4b, k_byte]);
 
-        // Official PT-E560BT order (manual §2.1 & §2.2.3): ESC i d margin
-        // right after ESC i K, followed by M 0x02 (TIFF PackBits compression)
-        // which both compresses high-res rasters 3-6x and legally enables 0x5A
-        // zero-raster lines.
+        // Official PT-E560BT order (manual §2.1 & §2.2.3):
+        // ESC i p 01 (buffered printing), ESC i L 00 01 01 (monochrome),
+        // ESC i C 01 FF FF FF (black), ESC i d margin, M 02 (TIFF PackBits
+        // compression — compresses high-res rasters 3-6x and legally enables
+        // 0x5A zero-raster lines).
+        job.push(cmd_buffered_printing());
+        job.push(cmd_print_line_control_mono());
+        job.push(cmd_color_black());
         let base_margin = opts
             .trailing_margin_dots
             .unwrap_or(HOST_CUT_TRAILING_MARGIN_DOTS);
@@ -748,18 +786,34 @@ mod tests {
             },
         );
         // Official Brother PT-E560BT driver sequence (§2.1 & §2.2.3):
-        // ESC i M 0x40, ESC i A 0x01, ESC i K 0x0C, ESC i d margin, M 0x02 TIFF.
+        // ESC i a 01, ESC i ! 00, ESC i z, ESC i M 0x40, ESC i A 0x01,
+        // ESC i K 0x0C, ESC i p 01, ESC i L 00 01 01, ESC i C 01 FF FF FF,
+        // ESC i d margin, M 0x02 TIFF.
+        let r = job.iter().position(|c| *c == [0x1b, 0x69, 0x61, 0x01]);
+        let notif = job.iter().position(|c| *c == [0x1b, 0x69, 0x21, 0x00]);
         let m = job.iter().position(|c| *c == [0x1b, 0x69, 0x4d, 0x40]);
         let a = job.iter().position(|c| *c == [0x1b, 0x69, 0x41, 0x01]);
         let k = job.iter().position(|c| *c == [0x1b, 0x69, 0x4b, 0x0c]);
+        let p = job.iter().position(|c| *c == [0x1b, 0x69, 0x70, 0x01]);
+        let l = job
+            .iter()
+            .position(|c| *c == [0x1b, 0x69, 0x4c, 0x00, 0x01, 0x01]);
+        let col = job
+            .iter()
+            .position(|c| *c == [0x1b, 0x69, 0x43, 0x01, 0xff, 0xff, 0xff]);
         let d = job.iter().position(|c| *c == [0x1b, 0x69, 0x64, 0x18, 0x00]);
         let tiff = job.iter().position(|c| *c == [0x4d, 0x02]);
+        assert!(r.is_some(), "ESC i a 01 missing");
+        assert!(notif.is_some(), "ESC i ! 00 missing");
         assert!(m.is_some(), "ESC i M 0x40 (auto-cut on) missing");
         assert!(a.is_some(), "ESC i A 0x01 (cut each label) missing");
         assert!(k.is_some(), "ESC i K 0x0C (half-cut, no chain) missing");
+        assert!(p.is_some(), "ESC i p 01 (buffered printing) missing");
+        assert!(l.is_some(), "ESC i L (mono line control) missing");
+        assert!(col.is_some(), "ESC i C (black color) missing");
         assert!(d.is_some(), "ESC i d margin missing");
         assert!(tiff.is_some(), "M 0x02 TIFF compression missing");
-        assert!(m < a && a < k && k < d && d < tiff);
+        assert!(r < notif && notif < m && m < a && a < k && k < p && p < l && l < col && col < d && d < tiff);
         assert_eq!(*job.last().unwrap(), [0x1a]);
         assert!(tiff < Some(job.len() - 1), "mode commands must precede raster/finalize");
     }
