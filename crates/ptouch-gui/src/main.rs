@@ -110,10 +110,111 @@ fn main() -> std::process::ExitCode {
     let args = LaunchArgs::parse();
     let report = startup::StartupReport::new(!args.smoke_test);
     report.install_panic_hook();
-    if let Err(error) = env_logger::try_init() {
+    if let Err(error) = init_logging() {
         report.record(&format!("Logger setup: {error}"));
     }
     run_application(args, &report)
+}
+
+/// Persistent rolling print-session log path (`~/.local/share/io.github.vowstar.ptouch-gui/print_debug.log` on Linux).
+fn print_debug_log_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| std::path::PathBuf::from(h).join(".local").join("share"))
+            })?;
+        Some(base.join("io.github.vowstar.ptouch-gui").join("print_debug.log"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+struct PrintDebugTeeLogger {
+    inner: env_logger::Logger,
+    file: Option<std::sync::Mutex<std::path::PathBuf>>,
+}
+
+impl PrintDebugTeeLogger {
+    fn wants_file(record: &log::Record<'_>) -> bool {
+        if record.level() > log::Level::Info {
+            return false;
+        }
+        let target = record.target();
+        target.starts_with("ptouch_core::session")
+            || target.starts_with("ptouch_core::bluetooth")
+            || target.starts_with("ptouch_gui::printer_worker")
+    }
+}
+
+impl log::Log for PrintDebugTeeLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        self.inner.enabled(metadata)
+            || (self.file.is_some()
+                && metadata.level() <= log::Level::Info
+                && (metadata.target().starts_with("ptouch_core::session")
+                    || metadata.target().starts_with("ptouch_core::bluetooth")
+                    || metadata.target().starts_with("ptouch_gui::printer_worker")))
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.inner.matches(record) {
+            self.inner.log(record);
+        }
+        if let Some(path_lock) = &self.file
+            && Self::wants_file(record)
+            && let Ok(path) = path_lock.lock()
+        {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            // Keep the rolling diagnostic log bounded at ~256 KiB.
+            if let Ok(meta) = std::fs::metadata(&*path)
+                && meta.len() > 256 * 1024
+                && let Ok(existing) = std::fs::read(&*path)
+            {
+                let keep_from = existing.len().saturating_sub(128 * 1024);
+                let _ = std::fs::write(&*path, &existing[keep_from..]);
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&*path)
+            {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                use std::io::Write as _;
+                let _ = writeln!(
+                    f,
+                    "[{secs:.3}] {:<5} [{}] {}",
+                    record.level(),
+                    record.target(),
+                    record.args()
+                );
+            }
+        }
+    }
+
+    fn flush(&self) {
+        self.inner.flush();
+    }
+}
+
+fn init_logging() -> Result<(), log::SetLoggerError> {
+    let inner = env_logger::Builder::from_default_env().build();
+    let max_level = inner.filter().max(log::LevelFilter::Info);
+    let file = print_debug_log_path().map(std::sync::Mutex::new);
+    log::set_boxed_logger(Box::new(PrintDebugTeeLogger { inner, file }))?;
+    log::set_max_level(max_level);
+    Ok(())
 }
 
 // Keep GUI setup and its stack frames out of the diagnostic entry point.

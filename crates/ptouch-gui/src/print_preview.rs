@@ -376,9 +376,7 @@ pub fn cut_mode_description(mode: CutMode) -> &'static str {
         CutMode::HalfCutCoil => {
             "Half-cut between every label (backing stays intact) with one full cut at the end."
         }
-        CutMode::FullCutEach => {
-            "Prints each label independently with its own pull tab, matching margins, and full cut."
-        }
+        CutMode::FullCutEach => "Full cut after every individual label.",
         CutMode::ContinuousStrip => {
             "No half-cuts between labels; one full cut at the end of the strip."
         }

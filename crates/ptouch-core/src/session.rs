@@ -674,17 +674,31 @@ impl<T: Transport> PrinterSession<T> {
         // "Receiving...".
         let job = protocol::build_print_page(lines, job_flags, &effective_opts, self.next_page);
         let chained = job.last().is_some_and(|c| c == &[0x0C]);
+        let header_hex: Vec<String> = job
+            .iter()
+            .take_while(|c| c.first() != Some(&0x47) && *c != &[0x5a])
+            .map(|c| {
+                c.iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        let non_blank_lines = job.iter().filter(|c| c.first() == Some(&0x47)).count();
         info!(
-            "Print job: model={}, tape={}mm, input_lines={}, length={:.2}mm, dpi={}, quality={:?}, cut={:?}, chain={}, wire_bytes={}, final={:02x?}",
+            "Print job: model={}, tape={}mm, input_lines={}, non_blank={}, length={:.2}mm, dpi={}, quality={:?}, cut={:?}, chain={}, next_page={}, wire_bytes={}, headers=[{}], final={:02x?}",
             self.profile.name,
             effective_opts.media_width,
             lines.len(),
+            non_blank_lines,
             lines.len() as f64 * 25.4 / f64::from(self.profile.dpi),
             self.profile.dpi,
             effective_opts.quality,
             effective_opts.cut_mode,
             chained,
+            self.next_page,
             job.iter().map(Vec::len).sum::<usize>(),
+            header_hex.join(" | "),
             job.last().unwrap_or(&Vec::new())
         );
         let started = Instant::now();
@@ -783,31 +797,71 @@ impl<T: Transport> PrinterSession<T> {
             let command_started = Instant::now();
             if let Err(error) = self.transport.send(&chunk, remaining.min(transfer_timeout)) {
                 warn!(
-                    "Print transfer stopped at command {}/{}, after {} raster lines and {} bytes: {}",
+                    "Print transfer stopped at command {}/{}, after {} raster lines and {} bytes ({:.3}s elapsed, chunk={:02x?}): {}",
                     index + 1,
                     total_chunks,
                     sent_lines,
                     sent_bytes,
+                    start.elapsed().as_secs_f64(),
+                    &chunk[..chunk.len().min(20)],
                     error
                 );
+                // Probe briefly for any asynchronous 32-byte error/status frame
+                // the printer may have sent back while our write was blocked.
+                let mut rx = [0u8; STATUS_PACKET_SIZE * 2];
+                match self
+                    .transport
+                    .receive(&mut rx, Duration::from_millis(250))
+                {
+                    Ok(n) if n > 0 => {
+                        let slice = &rx[..n.min(rx.len())];
+                        if slice.len() >= STATUS_PACKET_SIZE
+                            && let Some(st) = PrinterStatus::from_bytes(&slice[..STATUS_PACKET_SIZE])
+                        {
+                            warn!(
+                                "Printer RX after write failure ({} B): type={} phase={:#04x}/{:#06x} err1={:#04x} err2={:#04x} ({}) raw={:02x?}",
+                                n,
+                                st.status_type_name(),
+                                st.phase_type,
+                                st.phase_number(),
+                                st.error_info_1,
+                                st.error_info_2,
+                                st.error_description(),
+                                slice
+                            );
+                        } else {
+                            warn!("Printer RX after write failure ({} B): {:02x?}", n, slice);
+                        }
+                    }
+                    Ok(_) => warn!("Printer RX after write failure: 0 bytes"),
+                    Err(rx_err) => warn!("Printer RX probe after write failure: {}", rx_err),
+                }
                 return Err(error);
             }
-            if command_started.elapsed() >= Duration::from_secs(1) {
-                debug!(
-                    "Command {} resumed after {:.3}s of USB flow control",
+            if command_started.elapsed() >= Duration::from_millis(250) {
+                info!(
+                    "Command {}/{} resumed after {:.3}s flow control (sent {} lines, {} bytes)",
                     index + 1,
-                    command_started.elapsed().as_secs_f64()
+                    total_chunks,
+                    command_started.elapsed().as_secs_f64(),
+                    sent_lines,
+                    sent_bytes
                 );
             }
             sent_bytes += chunk.len();
             if chunk.first() == Some(&0x47) || chunk == [0x5a] {
                 sent_lines += 1;
-                if sent_lines.is_multiple_of(1024) {
-                    debug!("Sent {} raster lines, {} bytes", sent_lines, sent_bytes);
+                if sent_lines.is_multiple_of(256) {
+                    info!(
+                        "Sent {} raster lines, {} bytes ({:.3}s)",
+                        sent_lines,
+                        sent_bytes,
+                        start.elapsed().as_secs_f64()
+                    );
                 }
             }
         }
-        debug!(
+        info!(
             "Sent all {} commands, {} raster lines, {} bytes in {:.3}s; awaiting device status",
             total_chunks,
             sent_lines,
@@ -1157,12 +1211,15 @@ where
         let status = parse_status_packet(&response, "Invalid status header after print")?;
         profile.check_status_identity(&status)?;
 
-        debug!(
-            "Print status: type={}, phase_type={:#04x}, phase={:#04x}{:02x}, notification={:#04x}",
+        info!(
+            "Print status ({:.3}s): type={}, phase_type={:#04x}, phase={:#04x}{:02x}, err1={:#04x}, err2={:#04x}, notification={:#04x}",
+            started.elapsed().as_secs_f64(),
             status.status_type_name(),
             status.phase_type,
             status.phase_number_hi,
             status.phase_number_lo,
+            status.error_info_1,
+            status.error_info_2,
             status.notification_number
         );
 

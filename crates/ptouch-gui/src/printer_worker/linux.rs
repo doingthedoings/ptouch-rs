@@ -110,6 +110,14 @@ pub(super) fn print(
 ) -> Result<PrintOutcome, PrintFailure> {
     let expected =
         expected.ok_or_else(|| PrintFailure::before_print("Refresh before printing."))?;
+    log::info!(
+        "BT print start: addr={}, lines={}, quality={:?}, cut={:?}, margin_dots={:?}",
+        address,
+        lines.len(),
+        opts.quality,
+        opts.cut_mode,
+        opts.trailing_margin_dots
+    );
     let mut printer = open(address).map_err(PrintFailure::before_print)?;
     printer.set_cancellation_token(cancellation.clone());
     printer.init().map_err(PrintFailure::before_print)?;
@@ -137,6 +145,10 @@ pub(super) fn print(
             tape_changed: None,
         }),
     };
+    match &result {
+        Ok(outcome) => log::info!("BT print finished: {:?}", outcome),
+        Err(failure) => log::warn!("BT print failed: {}", failure.message),
+    }
     let _ = printer.close();
     result
 }
@@ -155,28 +167,31 @@ pub(super) fn print_batch(
     }
     let expected =
         expected.ok_or_else(|| PrintFailure::before_print("Refresh before printing."))?;
+    log::info!(
+        "BT print_batch start: addr={}, pages={}, quality={:?}, cut={:?}, margin_dots={:?}",
+        address,
+        rows.len(),
+        opts.quality,
+        opts.cut_mode,
+        opts.trailing_margin_dots
+    );
     let mut printer = open(address).map_err(PrintFailure::before_print)?;
     printer.set_cancellation_token(cancellation.clone());
     printer.init().map_err(PrintFailure::before_print)?;
-    let standalone_each = opts.cut_mode == ptouch_core::protocol::CutMode::FullCutEach;
     let last = rows.len() - 1;
     let mut result: Result<(), PtouchError> = Ok(());
     for (idx, lines) in rows.iter().enumerate() {
-        // In FullCutEach mode, print each label as a standalone single-page job
-        // (fresh init + n9=2 + 0x1A) over the same SPP connection so every label
-        // — especially split double-height halves — gets an identical pull tab
-        // and identical leading/trailing margins instead of chained page-2
-        // tightening.
-        if standalone_each && idx > 0 {
-            if let Err(err) = printer.init() {
-                result = Err(err);
-                break;
-            }
-        }
         let row_opts = JobOptions {
-            chain_print: !standalone_each && idx < last,
+            chain_print: idx < last,
             ..opts
         };
+        log::info!(
+            "BT print_batch page {}/{}: lines={}, chain={}",
+            idx + 1,
+            rows.len(),
+            lines.len(),
+            row_opts.chain_print
+        );
         result = printer.print_raster_job(lines, (idx == 0).then_some(expected), row_opts);
         if result.is_err() {
             break;
@@ -202,6 +217,10 @@ pub(super) fn print_batch(
             tape_changed: None,
         }),
     };
+    match &outcome {
+        Ok(res) => log::info!("BT print_batch finished: {:?}", res),
+        Err(failure) => log::warn!("BT print_batch failed: {}", failure.message),
+    }
     let _ = printer.close();
     outcome
 }
