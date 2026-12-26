@@ -112,6 +112,42 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
             action = Some(2);
         }
     });
+    if state.can_translate_selection() && !state.overall_flip_h {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Center group:")
+                    .small()
+                    .color(crate::theme::TEXT_SECONDARY),
+            );
+            if ui
+                .small_button("Center H")
+                .on_hover_text(
+                    "Center the combined bounding box of all selected items horizontally on the label",
+                )
+                .clicked()
+            {
+                action = Some(3);
+            }
+            if ui
+                .small_button("Center V")
+                .on_hover_text(
+                    "Center the combined bounding box of all selected items vertically on the tape",
+                )
+                .clicked()
+            {
+                action = Some(4);
+            }
+            if ui
+                .small_button("Both")
+                .on_hover_text(
+                    "Center the combined bounding box of all selected items both horizontally and vertically",
+                )
+                .clicked()
+            {
+                action = Some(5);
+            }
+        });
+    }
     let objects: Vec<_> = indices
         .iter()
         .filter_map(|index| state.elements[*index].as_object())
@@ -354,6 +390,15 @@ fn apply_action(state: &mut AppState, action: Option<u8>) {
         }
         Some(2) => {
             state.delete_selection();
+        }
+        Some(3) => {
+            state.center_selection_bounds(true, false);
+        }
+        Some(4) => {
+            state.center_selection_bounds(false, true);
+        }
+        Some(5) => {
+            state.center_selection_bounds(true, true);
         }
         _ => {}
     }

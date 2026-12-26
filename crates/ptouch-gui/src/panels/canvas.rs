@@ -1560,6 +1560,11 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                     hit: press_hit.map(|hit| (hit.target, hit.action == CanvasAction::Move)),
                     pixels_per_mm: f64::from(dpi) / 25.4 * f64::from(state.zoom),
                     snap,
+                    center_guides: Some(crate::selection_canvas::CenterGuideGeometry {
+                        label_rect,
+                        tape_rect,
+                        margin_l_mm: state.effective_margins_mm().0,
+                    }),
                 },
             );
             if multiple_gesture {
