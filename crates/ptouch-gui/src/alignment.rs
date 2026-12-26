@@ -143,6 +143,40 @@ pub fn align_free_vertical(
     changed
 }
 
+/// Align a freely positioned object horizontally within `usable_width_mm`
+/// (the label width minus any active left/right custom margins), so clicking
+/// Left, Center, or Right immediately places even a single-line text object at
+/// the left margin, dead center, or right margin of the label.
+pub fn align_free_horizontal(
+    object: &mut LabelObject,
+    usable_width_mm: f64,
+    align: ptouch_render::text::TextAlign,
+) -> bool {
+    if !object
+        .layout
+        .as_ref()
+        .is_some_and(|p| p.placement == Placement::Free)
+    {
+        return false;
+    }
+    let (sin, cos) = f64::from(object.rotation).to_radians().sin_cos();
+    let box_w = object.content_box.as_ref().map_or(object.frame.width_mm, |c| {
+        c.width_mm * cos.abs() + c.height_mm * sin.abs()
+    });
+    let slack = (usable_width_mm - box_w).max(0.0);
+    let target_x = match align {
+        ptouch_render::text::TextAlign::Left => 0.0,
+        ptouch_render::text::TextAlign::Center => slack * 0.5,
+        ptouch_render::text::TextAlign::Right => slack,
+    };
+    if (object.frame.x_mm - target_x).abs() > 1e-4 {
+        object.frame.x_mm = target_x;
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

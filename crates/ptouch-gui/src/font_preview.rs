@@ -1274,10 +1274,18 @@ fn draw_manager_font_row(
         egui::pos2(main_rect.left() + 4.0, main_rect.top()),
         egui::pos2((main_rect.right() - 192.0).max(main_rect.left() + 120.0), main_rect.bottom()),
     );
+    let latin_ok = ptouch_render::font::font_supports_latin(font);
+    let display_name = if latin_ok {
+        font.to_string()
+    } else if cat == FontCategory::SymbolIcon {
+        format!("{font}  (icons only, no A–Z)")
+    } else {
+        format!("{font}  (non-Latin)")
+    };
     ui.painter().with_clip_rect(name_rect).text(
         egui::pos2(name_rect.left(), name_rect.center().y),
         egui::Align2::LEFT_CENTER,
-        font,
+        display_name,
         egui::FontId::proportional(13.0),
         fg,
     );

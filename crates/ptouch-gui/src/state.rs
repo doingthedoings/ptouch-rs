@@ -1834,6 +1834,104 @@ impl AppState {
         }
     }
 
+    /// Usable inner width (mm) between custom left and right margins when a
+    /// manual label width is set.
+    pub fn usable_width_mm(&self) -> Option<f64> {
+        let mw = self.manual_width_mm?;
+        let (ml, mr) = self.effective_margins_mm();
+        Some((mw - ml - mr).max(2.0))
+    }
+
+    /// Current usable inner width (mm) of the active label (manual width minus
+    /// margins if manual, otherwise rendered bitmap width minus margins).
+    pub fn active_usable_width_mm(&self) -> f64 {
+        if let Some(u) = self.usable_width_mm() {
+            return u;
+        }
+        let (ml, mr) = self.effective_margins_mm();
+        let dpi = f64::from(self.target_dpi().max(1));
+        let total = self
+            .preview_bitmap
+            .as_ref()
+            .map(|b| f64::from(b.width()) * 25.4 / dpi)
+            .unwrap_or(f64::from(crate::tracks::EMPTY_LABEL_DISPLAY_MM));
+        (total - ml - mr).max(2.0)
+    }
+
+    /// Enforce custom left/right margins on all freely positioned objects of
+    /// the active label when `custom_margins` is enabled and a manual width is
+    /// set: oversized objects are scaled down proportionally to fit between the
+    /// two margin lines, and X positions are clamped inside `[0, usable_w - w]`.
+    pub fn enforce_custom_margins(&mut self) {
+        if !self.custom_margins {
+            return;
+        }
+        let Some(usable_w) = self.usable_width_mm() else {
+            return;
+        };
+        let mut changed = false;
+        let max_h = self.printable_height_mm();
+        for el in &mut self.elements {
+            let Some(obj) = el.as_object_mut() else {
+                continue;
+            };
+            if obj.scene.as_ref().is_some_and(|s| s.anchor.is_some()) {
+                continue;
+            }
+            if !obj
+                .layout
+                .as_ref()
+                .is_some_and(|p| p.placement == ptouch_render::object_layout::Placement::Free)
+            {
+                continue;
+            }
+            let (sin, cos) = f64::from(obj.rotation).to_radians().sin_cos();
+            let cur_w = obj.content_box.as_ref().map_or(obj.frame.width_mm, |c| {
+                c.width_mm * cos.abs() + c.height_mm * sin.abs()
+            });
+            if cur_w > usable_w + 1e-4 && cur_w > 0.1 {
+                let scale = (usable_w / cur_w).clamp(0.05, 1.0);
+                if let Some(c) = &mut obj.content_box {
+                    c.width_mm *= scale;
+                    c.height_mm *= scale;
+                }
+                obj.frame.width_mm *= scale;
+                obj.frame.height_mm = (obj.frame.height_mm * scale).min(max_h);
+                if let ObjectContent::Text {
+                    font_size: Some(sz),
+                    styles,
+                    ..
+                } = &mut obj.content
+                {
+                    *sz = (*sz * scale as f32).clamp(1.0, 512.0);
+                    for span in styles {
+                        if let Some(s) = &mut span.style.font_size {
+                            *s = (*s * scale as f32).clamp(1.0, 512.0);
+                        }
+                    }
+                }
+                changed = true;
+            }
+            let new_w = obj.content_box.as_ref().map_or(obj.frame.width_mm, |c| {
+                c.width_mm * cos.abs() + c.height_mm * sin.abs()
+            });
+            let max_x = (usable_w - new_w).max(0.0);
+            if obj.frame.x_mm > max_x + 1e-4 {
+                obj.frame.x_mm = max_x;
+                changed = true;
+            }
+            let max_y = (max_h - obj.frame.height_mm).max(0.0);
+            if obj.frame.y_mm > max_y + 1e-4 {
+                obj.frame.y_mm = max_y;
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_dirty();
+            self.print_preview.needs_refresh = true;
+        }
+    }
+
     /// Effective printable tape height in pixels for a track (doubled when
     /// joined with the next track into a double-height span).
     pub fn track_tape_width_px(&self, idx: usize) -> u32 {
@@ -1995,6 +2093,9 @@ impl AppState {
         if idx == self.active_track {
             self.manual_width_mm = clamped;
             self.output_range = Default::default();
+            if self.custom_margins && clamped.is_some() {
+                self.enforce_custom_margins();
+            }
             self.needs_rerender = true;
         }
         self.print_preview.needs_refresh = true;

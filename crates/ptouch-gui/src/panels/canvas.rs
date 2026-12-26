@@ -352,12 +352,15 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
             if ui
                 .toggle_value(&mut state.custom_margins, "Custom margins")
                 .on_hover_text(
-                    "Enable draggable left & right margin slider handles on the active label",
+                    "Enable draggable left & right margin slider handles on the active label and enforce safe margins",
                 )
                 .changed()
             {
                 if state.custom_margins && state.equal_margins {
                     state.margin_right_mm = state.margin_left_mm;
+                }
+                if state.custom_margins {
+                    state.enforce_custom_margins();
                 }
                 state.mark_dirty();
                 state.print_preview.needs_refresh = true;
@@ -371,6 +374,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                     if state.equal_margins {
                         state.margin_right_mm = state.margin_left_mm;
                     }
+                    state.enforce_custom_margins();
                     state.mark_dirty();
                     state.print_preview.needs_refresh = true;
                 }
@@ -390,6 +394,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                     if state.equal_margins {
                         state.margin_right_mm = state.margin_left_mm;
                     }
+                    state.enforce_custom_margins();
                     state.mark_dirty();
                     state.print_preview.needs_refresh = true;
                 }
@@ -407,6 +412,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                         )
                         .changed()
                     {
+                        state.enforce_custom_margins();
                         state.mark_dirty();
                         state.print_preview.needs_refresh = true;
                     }
@@ -1150,7 +1156,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("✕").small().color(crate::theme::DANGER),
+                                    egui::RichText::new("×").strong().color(crate::theme::DANGER),
                                 )
                                 .min_size(egui::vec2(22.0, 20.0)),
                             )
@@ -1359,6 +1365,7 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                                     }
                                 }
                             }
+                            state.enforce_custom_margins();
                             state.mark_dirty();
                             state.print_preview.needs_refresh = true;
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -2074,12 +2081,106 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                         match state.constrain_transform(drag.element, original, &mut object) {
                             Err(message) => state.status_message = message.into(),
                             Ok(clamped) => {
-                                state.transform_feedback(
-                                    clamped,
-                                    object.layout.as_ref().is_some_and(|p| {
-                                        p.placement == ptouch_render::object_layout::Placement::Free
-                                    }),
-                                );
+                                let is_free = object.layout.as_ref().is_some_and(|p| {
+                                    p.placement == ptouch_render::object_layout::Placement::Free
+                                });
+                                let is_free_move = is_free
+                                    && !drag.resize
+                                    && drag.rotation.is_none()
+                                    && !drag.gap
+                                    && drag.reorder.is_none()
+                                    && object.scene.as_ref().is_none_or(|s| s.anchor.is_none());
+
+                                // Enforce custom left/right margin boundaries when moving/resizing.
+                                if is_free
+                                    && state.custom_margins
+                                    && let Some(usable_w) = state.usable_width_mm()
+                                {
+                                    let max_x = (usable_w - object.frame.width_mm).max(0.0);
+                                    if object.frame.x_mm > max_x {
+                                        object.frame.x_mm = max_x;
+                                    }
+                                    if drag.resize && object.frame.x_mm + object.frame.width_mm > usable_w {
+                                        let avail = (usable_w - object.frame.x_mm).max(1.0);
+                                        if let Some(c) = &mut object.content_box
+                                            && object.frame.width_mm > 0.1
+                                        {
+                                            let scale = (avail / object.frame.width_mm).clamp(0.05, 1.0);
+                                            c.width_mm *= scale;
+                                            c.height_mm *= scale;
+                                            object.frame.width_mm *= scale;
+                                            object.frame.height_mm *= scale;
+                                        }
+                                    }
+                                }
+
+                                // Magnetic Snap-to-Center guides (horizontal & vertical) when dragging!
+                                if is_free_move {
+                                    let (margin_l, _) = state.effective_margins_mm();
+                                    let usable_w = state.active_usable_width_mm();
+                                    let printable_h_mm = state.printable_height_mm();
+                                    let px_per_mm = f64::from(ppm) * f64::from(state.zoom);
+                                    let snap_tol = (7.0 / px_per_mm.max(0.001)).max(0.6);
+                                    let guide_col = egui::Color32::from_rgb(0x38, 0xd9, 0xf5);
+
+                                    // Snap horizontal center to middle of usable label area.
+                                    let target_cx = usable_w * 0.5;
+                                    let obj_cx = object.frame.x_mm + object.frame.width_mm * 0.5;
+                                    if (state.manual_width_mm.is_some()
+                                        || usable_w > object.frame.width_mm + 0.5)
+                                        && (obj_cx - target_cx).abs() <= snap_tol
+                                    {
+                                        object.frame.x_mm =
+                                            (target_cx - object.frame.width_mm * 0.5).max(0.0);
+                                        let gx = label_rect.left()
+                                            + ((margin_l + target_cx) * px_per_mm) as f32;
+                                        let mut y = tape_rect.top();
+                                        while y < tape_rect.bottom() {
+                                            let y2 = (y + 5.0).min(tape_rect.bottom());
+                                            painter.line_segment(
+                                                [egui::pos2(gx, y), egui::pos2(gx, y2)],
+                                                egui::Stroke::new(1.5, guide_col),
+                                            );
+                                            y += 8.0;
+                                        }
+                                        let badge = egui::Rect::from_center_size(
+                                            egui::pos2(gx, tape_rect.top() - 8.0),
+                                            egui::vec2(46.0, 14.0),
+                                        );
+                                        painter.rect_filled(badge, 3.0, guide_col);
+                                        painter.text(
+                                            badge.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "Center",
+                                            egui::FontId::proportional(9.5),
+                                            egui::Color32::from_rgb(0x0b, 0x15, 0x1a),
+                                        );
+                                    }
+
+                                    // Snap vertical center to middle of printable tape height.
+                                    let target_cy = printable_h_mm * 0.5;
+                                    let obj_cy = object.frame.y_mm + object.frame.height_mm * 0.5;
+                                    if (obj_cy - target_cy).abs() <= snap_tol {
+                                        object.frame.y_mm = (target_cy
+                                            - object.frame.height_mm * 0.5)
+                                            .clamp(
+                                                0.0,
+                                                (printable_h_mm - object.frame.height_mm).max(0.0),
+                                            );
+                                        let gy = label_rect.top() + (target_cy * px_per_mm) as f32;
+                                        let mut x = label_rect.left();
+                                        while x < label_rect.right() {
+                                            let x2 = (x + 5.0).min(label_rect.right());
+                                            painter.line_segment(
+                                                [egui::pos2(x, gy), egui::pos2(x2, gy)],
+                                                egui::Stroke::new(1.5, guide_col),
+                                            );
+                                            x += 8.0;
+                                        }
+                                    }
+                                }
+
+                                state.transform_feedback(clamped, is_free);
                                 if object != before
                                     && let Err(message) =
                                         state.apply_object_edit(drag.element, object)

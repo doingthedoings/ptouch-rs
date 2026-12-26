@@ -503,19 +503,17 @@ fn show_unified_alignment_icons(
         ui.label("Align:");
         if let Some(align) = h_align {
             for (val, tip, frac) in [
-                (TextAlign::Left, "Align text left", 0.0),
-                (TextAlign::Center, "Align text center", 0.5),
-                (TextAlign::Right, "Align text right", 1.0),
+                (TextAlign::Left, "Align left (text & position on label)", 0.0),
+                (TextAlign::Center, "Align center (text & horizontal middle of label)", 0.5),
+                (TextAlign::Right, "Align right (text & right margin of label)", 1.0),
             ] {
                 if alignment_icon_button(ui, *align == val, tip, |p, r, fg| {
                     paint_h_align_icon(p, r, fg, val);
                 })
                 .clicked()
                 {
-                    if *align != val {
-                        *align = val;
-                        changed = true;
-                    }
+                    *align = val;
+                    changed = true;
                     h_clicked = Some(frac);
                 }
             }
@@ -1408,16 +1406,22 @@ fn show_content_box(
     if free && matches!(object.content, ObjectContent::Text { .. }) {
         let policy = object.layout.as_mut().unwrap();
         ui.horizontal(|ui| {
-            ui.label("Size:");
-            for (value, label) in [
+            ui.label("Text box:");
+            for (value, label, tip) in [
                 (
                     ptouch_render::object_layout::WidthSizing::Content,
-                    "Auto width",
+                    "Auto fit",
+                    "Resize the text box tightly around the text content (keeps label width independent)",
                 ),
-                (ptouch_render::object_layout::WidthSizing::Fixed, "Manual"),
+                (
+                    ptouch_render::object_layout::WidthSizing::Fixed,
+                    "Manual",
+                    "Keep a fixed text box size that you can resize independently with the handles",
+                ),
             ] {
                 changed |= ui
                     .selectable_value(&mut policy.width, value, label)
+                    .on_hover_text(tip)
                     .changed();
             }
         });
@@ -1505,8 +1509,8 @@ fn show_content_box(
         let pad = object.layout.as_ref().map_or(0.0, |p| p.padding_mm) * 2.0;
         let available_w = if free {
             state
-                .manual_width_mm
-                .map(|mw| (mw - pad).max(1.0))
+                .usable_width_mm()
+                .map(|uw| (uw - pad).max(1.0))
                 .unwrap_or(10_000.0)
         } else {
             (object.frame.width_mm - pad).max(0.5)
@@ -1645,6 +1649,7 @@ fn show_object_properties(
         .as_ref()
         .is_some_and(|p| p.placement == ptouch_render::object_layout::Placement::Free);
     let mut free_v_align_clicked: Option<VerticalAlign> = None;
+    let mut free_h_align_clicked: Option<TextAlign> = None;
     match &mut object.content {
         ObjectContent::Text {
             content,
@@ -1676,11 +1681,27 @@ fn show_object_properties(
                 Some(&mut state.format_apply_all),
                 resolved_auto_pt,
             );
+            // Warn clearly if an icon-only / non-Latin font (e.g. FontAwesome) is applied to ASCII text.
+            let active_font = styles
+                .first()
+                .and_then(|s| s.style.font_name.as_deref())
+                .unwrap_or(state.font_name.as_str());
+            if content.chars().any(|c| c.is_ascii_alphanumeric())
+                && !ptouch_render::font::font_supports_latin(active_font)
+            {
+                ui.colored_label(
+                    crate::theme::WARNING,
+                    format!(
+                        "{active_font} has no A–Z glyphs (icons/special script only); Latin letters fall back to Sans. Use Symbols & Icons… to insert icons."
+                    ),
+                );
+            }
             if content.contains("{{") {
                 ui.small("Fixed allocations keep template positions unchanged.");
             }
             ui.add_space(4.0);
             let before_va = object.frame.vertical_align;
+            let before_ha = *align;
             let flow_align_opt = (!is_free).then_some(alignment);
             if show_unified_alignment_icons(
                 ui,
@@ -1689,8 +1710,17 @@ fn show_object_properties(
                 flow_align_opt,
             ) {
                 changed = true;
-                if is_free && object.frame.vertical_align != before_va {
-                    free_v_align_clicked = Some(object.frame.vertical_align);
+                if is_free {
+                    if object.frame.vertical_align != before_va {
+                        free_v_align_clicked = Some(object.frame.vertical_align);
+                    }
+                    if *align != before_ha {
+                        free_h_align_clicked = Some(*align);
+                    } else if object.frame.vertical_align == before_va {
+                        // Even if the user clicked the already-active Left/Center/Right
+                        // button, snap the free object horizontally on the label!
+                        free_h_align_clicked = Some(*align);
+                    }
                 }
             }
             ui.add_space(4.0);
@@ -1922,6 +1952,13 @@ fn show_object_properties(
     }
     if let Some(va) = free_v_align_clicked {
         changed |= crate::alignment::align_free_vertical(object, state.printable_height_mm(), va);
+    }
+    if let Some(ha) = free_h_align_clicked {
+        changed |= crate::alignment::align_free_horizontal(
+            object,
+            state.active_usable_width_mm(),
+            ha,
+        );
     }
     if let Some((width_mm, height_mm)) = sync_table_box
         && let Some(content_box) = &mut object.content_box

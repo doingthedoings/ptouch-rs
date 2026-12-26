@@ -472,6 +472,57 @@ mod tests {
     }
 
     #[test]
+    fn custom_margins_enforce_bounds_and_horizontal_align_centers_free_text() {
+        use crate::state::AppState;
+        use ptouch_render::text::TextAlign;
+
+        let mut state = AppState {
+            tape_width_mm: 24,
+            tape_width_px: 128,
+            ..Default::default()
+        };
+        state.add_text();
+        state.set_track_manual_width(0, Some(90.0));
+        {
+            let obj = state.elements[0].as_object_mut().unwrap();
+            obj.frame.x_mm = 40.0;
+            obj.frame.width_mm = 70.0;
+            obj.content_box.as_mut().unwrap().width_mm = 70.0;
+        }
+        state.custom_margins = true;
+        state.equal_margins = true;
+        state.margin_left_mm = 15.0;
+        state.margin_right_mm = 15.0;
+        // Usable width is 90 - 30 = 60 mm; oversized 70 mm object at x=40 must shrink and clamp!
+        state.enforce_custom_margins();
+        let obj = state.elements[0].as_object().unwrap();
+        assert!(obj.frame.width_mm <= 60.0 + 1e-4);
+        assert!(obj.frame.x_mm + obj.frame.width_mm <= 60.0 + 1e-4);
+
+        // Shrink object to 20 mm wide and horizontally center within the 60 mm usable area.
+        {
+            let obj = state.elements[0].as_object_mut().unwrap();
+            obj.frame.width_mm = 20.0;
+            obj.content_box.as_mut().unwrap().width_mm = 20.0;
+            obj.frame.x_mm = 0.0;
+        }
+        let usable = state.active_usable_width_mm();
+        let obj = state.elements[0].as_object_mut().unwrap();
+        assert!(crate::alignment::align_free_horizontal(
+            obj,
+            usable,
+            TextAlign::Center
+        ));
+        assert!((obj.frame.x_mm - 20.0).abs() < 1e-4);
+        assert!(crate::alignment::align_free_horizontal(
+            obj,
+            usable,
+            TextAlign::Right
+        ));
+        assert!((obj.frame.x_mm - 40.0).abs() < 1e-4);
+    }
+
+    #[test]
     fn stacked_tracks_move_objects_manual_width_and_batch_print_all_labels() {
         use std::sync::mpsc;
         use crate::app::PtouchApp;

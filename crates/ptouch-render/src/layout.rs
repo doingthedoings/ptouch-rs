@@ -575,6 +575,20 @@ pub fn render_document_with_margins(
     for (_, segment, left, top) in &segments {
         segment.paint(&mut bitmap, *left, *top);
     }
+    // Strictly enforce protected left/right margin bands so ink never bleeds
+    // into custom margin zones on the preview or printed tape.
+    if left_margin_px > 0 || right_margin_px > 0 {
+        let safe_left = left_margin_px.min(total_width);
+        let safe_right = total_width.saturating_sub(right_margin_px).max(safe_left);
+        for y in 0..tape_width_px {
+            for x in 0..safe_left {
+                bitmap.set_pixel(x, y, false);
+            }
+            for x in safe_right..total_width {
+                bitmap.set_pixel(x, y, false);
+            }
+        }
+    }
     for rect in &mut bounds {
         if doc.flip_h {
             rect.x = total_width.saturating_sub(rect.x).saturating_sub(rect.width);
