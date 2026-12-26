@@ -272,19 +272,29 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
             .collect();
         let family = families
             .first()
-            .filter(|first| families.iter().all(|family| family == *first));
-        egui::ComboBox::from_label("Font")
-            .selected_text(family.map_or("Different values", String::as_str))
-            .show_ui(ui, |ui| {
-                for name in &state.available_fonts {
-                    if ui.selectable_label(family == Some(name), name).clicked() {
-                        changes.push(SharedEdit::Style(StylePatch {
-                            font_name: Some(Some(name.clone())),
-                            ..Default::default()
-                        }));
-                    }
-                }
-            });
+            .filter(|first| families.iter().all(|family| family == *first))
+            .cloned();
+        ui.label("Font:");
+        let mut multi_search = ui
+            .data(|d| d.get_temp::<String>(ui.id().with("multi_font_search")))
+            .unwrap_or_default();
+        if let Some(Some(name)) = crate::font_preview::show_font_picker_row(
+            ui,
+            "multi_select_font_picker",
+            &state.available_fonts,
+            &mut state.font_library,
+            crate::font_preview::FontPickerTarget::MultiSelect,
+            family.as_deref(),
+            family.as_deref().unwrap_or("Different values"),
+            &mut multi_search,
+            false,
+        ) {
+            changes.push(SharedEdit::Style(StylePatch {
+                font_name: Some(Some(name)),
+                ..Default::default()
+            }));
+        }
+        ui.data_mut(|d| d.insert_temp(ui.id().with("multi_font_search"), multi_search));
     }
     ui.separator();
     if let Some(value) = number(

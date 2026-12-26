@@ -304,50 +304,70 @@ fn editing_format(
 ) -> TextFormat {
     use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
     let name = style.font_name.as_deref().unwrap_or(default_font);
+    let latin_ok = ptouch_render::font::font_supports_latin(name);
     let key = format!("inline:{name}:{}:{}", style.bold, style.italic);
     let family = FontFamily::Name(key.clone().into());
-    let cache_id = Id::new("inline_font_faces");
-    let mut loaded = ctx
-        .data_mut(|data| data.get_temp::<HashSet<String>>(cache_id))
-        .unwrap_or_default();
-    if !loaded.contains(&key) && loaded.len() < 64 {
-        loaded.insert(key.clone());
-        if let Some((bytes, index)) = ptouch_render::font::face_data(name, style.bold, style.italic)
-        {
-            let mut data = FontData::from_owned(bytes);
-            data.index = index;
-            ctx.add_font(FontInsert {
-                name: key.clone(),
-                data,
-                families: vec![InsertFontFamily {
-                    family: family.clone(),
-                    priority: FontPriority::Highest,
-                }],
-            });
-            for (suffix, bytes) in [
-                (
-                    "cjk",
-                    include_bytes!("../assets/fonts/DroidSansFallback.ttf").as_slice(),
-                ),
-                (
-                    "emoji",
-                    include_bytes!("../assets/fonts/NotoEmoji.ttf").as_slice(),
-                ),
-            ] {
+    if latin_ok {
+        let cache_id = Id::new("inline_font_faces");
+        let mut loaded = ctx
+            .data_mut(|data| data.get_temp::<HashSet<String>>(cache_id))
+            .unwrap_or_default();
+        if !loaded.contains(&key) && loaded.len() < 64 {
+            loaded.insert(key.clone());
+            if let Some((bytes, index)) =
+                ptouch_render::font::face_data(name, style.bold, style.italic)
+            {
+                let mut data = FontData::from_owned(bytes);
+                data.index = index;
                 ctx.add_font(FontInsert {
-                    name: format!("{key}:{suffix}"),
-                    data: FontData::from_static(bytes),
+                    name: key.clone(),
+                    data,
                     families: vec![InsertFontFamily {
                         family: family.clone(),
-                        priority: FontPriority::Lowest,
+                        priority: FontPriority::Highest,
                     }],
                 });
+                // Always attach a verified Latin sans fallback before CJK/emoji
+                // so partial-coverage display fonts never show tofu boxes.
+                if let Some((latin_bytes, latin_idx)) =
+                    ptouch_render::font::default_latin_face_data()
+                {
+                    let mut latin_data = FontData::from_owned(latin_bytes);
+                    latin_data.index = latin_idx;
+                    ctx.add_font(FontInsert {
+                        name: format!("{key}:latin"),
+                        data: latin_data,
+                        families: vec![InsertFontFamily {
+                            family: family.clone(),
+                            priority: FontPriority::Lowest,
+                        }],
+                    });
+                }
+                for (suffix, bytes) in [
+                    (
+                        "cjk",
+                        include_bytes!("../assets/fonts/DroidSansFallback.ttf").as_slice(),
+                    ),
+                    (
+                        "emoji",
+                        include_bytes!("../assets/fonts/NotoEmoji.ttf").as_slice(),
+                    ),
+                ] {
+                    ctx.add_font(FontInsert {
+                        name: format!("{key}:{suffix}"),
+                        data: FontData::from_static(bytes),
+                        families: vec![InsertFontFamily {
+                            family: family.clone(),
+                            priority: FontPriority::Lowest,
+                        }],
+                    });
+                }
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
+            ctx.data_mut(|data| data.insert_temp(cache_id, loaded));
         }
-        ctx.data_mut(|data| data.insert_temp(cache_id, loaded));
     }
-    let available = ctx.fonts(|fonts| fonts.families().contains(&family));
+    let available = latin_ok && ctx.fonts(|fonts| fonts.families().contains(&family));
     TextFormat {
         font_id: FontId::new(
             (style.font_size.unwrap_or(base_size) / base_size * 16.0).clamp(4.0, 128.0),
@@ -423,12 +443,22 @@ pub fn show(
     base_size: f32,
     fonts: &[String],
 ) -> bool {
-    show_with_base_size(ui, content, spans, id, default_font, base_size, fonts, None)
+    show_with_base_size(
+        ui,
+        content,
+        spans,
+        id,
+        default_font,
+        base_size,
+        fonts,
+        None,
+        None,
+        crate::font_preview::FontPickerTarget::RichText,
+    )
 }
 
-/// Like [`show`], but when `object_font_size` is provided and no text is
-/// highlighted, editing the `Size:` box updates the whole text object's font
-/// size immediately instead of only queuing a pending typing size.
+/// Like [`show`], with optional whole-object font size binding and persistent
+/// `FontLibraryState` for pinned favorites + categorized Font Manager.
 #[allow(clippy::too_many_arguments)]
 pub fn show_with_base_size(
     ui: &mut Ui,
@@ -439,6 +469,8 @@ pub fn show_with_base_size(
     base_size: f32,
     fonts: &[String],
     mut object_font_size: Option<&mut Option<f32>>,
+    font_library: Option<&mut crate::font_preview::FontLibraryState>,
+    font_target: crate::font_preview::FontPickerTarget,
 ) -> bool {
     let base_size = if base_size.is_finite() && base_size > 0.0 {
         base_size
@@ -855,35 +887,29 @@ pub fn show_with_base_size(
     } else {
         "Selection font:"
     });
-    ComboBox::from_id_salt(id.with("font"))
-        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .selected_text(if mixed_font {
-            "Mixed fonts"
-        } else {
-            selected_style.font_name.as_deref().unwrap_or(default_font)
-        })
-        .width(ui.available_width().max(80.0))
-        .show_ui(ui, |ui| {
-            ui.add(
-                TextEdit::singleline(&mut session.font_search)
-                    .desired_width(260.0)
-                    .hint_text("Search selection font..."),
-            );
-            if let Some(choice) = crate::font_preview::show_font_list(
-                ui,
-                id.with("font_list"),
-                fonts,
-                selected_style.font_name.as_deref(),
-                &session.font_search,
-                true,
-            ) {
-                ui.close();
-                action = Some(Action::Format(StylePatch {
-                    font_name: Some(choice),
-                    ..Default::default()
-                }));
-            }
-        });
+    let font_display = if mixed_font {
+        "Mixed fonts"
+    } else {
+        selected_style.font_name.as_deref().unwrap_or(default_font)
+    };
+    let mut temp_library = crate::font_preview::FontLibraryState::default();
+    let library = font_library.unwrap_or(&mut temp_library);
+    if let Some(choice) = crate::font_preview::show_font_picker_row(
+        ui,
+        id.with("font"),
+        fonts,
+        library,
+        font_target,
+        selected_style.font_name.as_deref(),
+        font_display,
+        &mut session.font_search,
+        true,
+    ) {
+        action = Some(Action::Format(StylePatch {
+            font_name: Some(choice),
+            ..Default::default()
+        }));
+    }
     if let Some(action) = action {
         // A style click ends unfinished composition before changing the selection.
         if let Some(prior) = session.composition.take() {

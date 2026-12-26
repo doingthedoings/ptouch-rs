@@ -92,6 +92,10 @@ impl PtouchApp {
                     .and_then(|storage| eframe::get_value(storage, "calibration_profiles"))
                     .unwrap_or_default(),
                 available_fonts: ptouch_render::font::list_fonts(),
+                font_library: cc
+                    .storage
+                    .and_then(|storage| eframe::get_value(storage, "font_library"))
+                    .unwrap_or_default(),
                 printer_cmd_tx: enable_printer.then_some(cmd_tx),
                 printer_status: (!enable_printer).then(|| "Offline mode".to_string()),
                 ..AppState::default()
@@ -118,6 +122,12 @@ impl PtouchApp {
         }
         if std::env::var_os("PTOUCH_GUI_OPEN_SYMBOLS").is_some() {
             app.state.symbol_picker.open = true;
+        }
+        if std::env::var_os("PTOUCH_GUI_OPEN_FONTS").is_some() {
+            app.state.font_library.open_manager(
+                crate::font_preview::FontPickerTarget::LabelDefault,
+                Some(app.state.font_name.as_str()),
+            );
         }
         app
     }
@@ -1045,6 +1055,7 @@ impl PtouchApp {
         panels::info::show(&ctx, &mut self.state.info_open);
         crate::calibration_dialog::show_calibration_dialog(&ctx, &mut self.state);
         crate::symbols::show_symbol_picker(&ctx, &mut self.state);
+        crate::font_preview::show_font_manager(&ctx, &mut self.state);
         self.handle_print_preview(&ctx);
         self.handle_screenshot_capture(&ctx);
         let selection = self.state.selected_indices();
@@ -1073,6 +1084,7 @@ impl eframe::App for PtouchApp {
             "calibration_profiles",
             &self.state.calibration_profiles,
         );
+        eframe::set_value(storage, "font_library", &self.state.font_library);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

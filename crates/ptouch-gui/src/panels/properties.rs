@@ -402,32 +402,19 @@ fn show_font_properties(
 ) -> bool {
     let mut changed = false;
     ui.label("Default font (label):");
-    ui.add(
-        egui::TextEdit::singleline(&mut state.font_search)
-            .desired_width(f32::INFINITY)
-            .hint_text("Search fonts..."),
+    let current_font = state.font_name.clone();
+    let selected_font = crate::font_preview::show_font_picker_row(
+        ui,
+        "font_selector",
+        &state.available_fonts,
+        &mut state.font_library,
+        crate::font_preview::FontPickerTarget::LabelDefault,
+        Some(current_font.as_str()),
+        &current_font,
+        &mut state.font_search,
+        false,
     )
-    .on_hover_text("Filter available system fonts by name");
-    let mut selected_font = None;
-    egui::ComboBox::from_id_salt("font_selector")
-        .selected_text(&state.font_name)
-        .width(ui.available_width().max(160.0))
-        .height(300.0)
-        .show_ui(ui, |ui| {
-            if let Some(Some(font)) = crate::font_preview::show_font_list(
-                ui,
-                "label_font_preview_list",
-                &state.available_fonts,
-                Some(state.font_name.as_str()),
-                &state.font_search,
-                false,
-            ) {
-                selected_font = Some(font);
-                ui.close();
-            }
-        })
-        .response
-        .on_hover_text("Choose the default font family for this label (with live rendered previews)");
+    .flatten();
     if let Some(font) = selected_font {
         if state.uses_scene() {
             match state.apply_scene_font(font) {
@@ -1146,6 +1133,8 @@ fn show_object_properties(
                 base_size_for_editor,
                 &state.available_fonts,
                 Some(font_size),
+                Some(&mut state.font_library),
+                crate::font_preview::FontPickerTarget::RichText,
             );
             if content.contains("{{") {
                 ui.small("Fixed allocations keep template positions unchanged.");
@@ -1765,7 +1754,7 @@ fn show_table_properties(
         state.selected_element,
         active,
     ));
-    changed |= crate::rich_text_editor::show(
+    changed |= crate::rich_text_editor::show_with_base_size(
         ui,
         &mut cell.content,
         &mut cell.styles,
@@ -1773,6 +1762,9 @@ fn show_table_properties(
         &state.font_name,
         cell.font_size.unwrap_or(10.0),
         &state.available_fonts,
+        Some(&mut cell.font_size),
+        Some(&mut state.font_library),
+        crate::font_preview::FontPickerTarget::TableCell,
     );
     changed |= show_font_properties(ui, &mut cell.font_size, &mut cell.align, true, true, state);
     changed |= show_vertical_alignment(ui, &mut cell.vertical_align);

@@ -246,6 +246,11 @@ pub struct AppState {
     pub overall_flip_v: bool,
     /// Cached list of available system font family names.
     pub available_fonts: Vec<String>,
+    /// Persistent font favorites, custom categories, and Font Manager state.
+    pub font_library: crate::font_preview::FontLibraryState,
+    /// When true, text formatting buttons/font/size apply to the entire text
+    /// element instead of requiring manual text highlighting first.
+    pub format_apply_all: bool,
     /// The rendered preview bitmap (1-bit).
     pub preview_bitmap: Option<LabelBitmap>,
     /// The preview texture uploaded to the GPU.
@@ -386,6 +391,8 @@ impl Default for AppState {
             overall_flip_h: false,
             overall_flip_v: false,
             available_fonts: Vec::new(),
+            font_library: Default::default(),
+            format_apply_all: true,
             preview_bitmap: None,
             preview_texture: None,
             preview_bounds: Vec::new(),
