@@ -679,7 +679,7 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                                 "Trailing blank margin between the end of ink and the cut line.",
                             );
 
-                        if state.printer_quality_modes {
+                        if state.can_use_quality_modes() {
                             ui.add_space(10.0);
                             ui.label(
                                 egui::RichText::new("Resolution:")

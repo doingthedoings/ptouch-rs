@@ -113,13 +113,16 @@ pub fn find_gui_binary() -> Option<PathBuf> {
 }
 
 /// Launch `ptouch-gui` detached with an optional `.ptl` file argument.
-pub fn launch_gui(project_path: Option<&Path>) -> Result<PathBuf, String> {
+pub fn launch_gui(project_path: Option<&Path>, high_res_180x360: bool) -> Result<PathBuf, String> {
     let bin = find_gui_binary().ok_or_else(|| {
         "Cannot find sibling ptouch-gui binary next to ptouch-mcp; build ptouch-gui first".to_string()
     })?;
     let mut cmd = std::process::Command::new(&bin);
     if let Some(path) = project_path {
         cmd.arg(path);
+    }
+    if high_res_180x360 {
+        cmd.env("PTOUCH_GUI_HIGH_RES", "1");
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

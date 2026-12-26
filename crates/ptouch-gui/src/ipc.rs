@@ -394,7 +394,7 @@ pub fn handle_request(state: &mut AppState, request: IpcRequest) -> IpcResponse 
                 state.print_preview.copies = c.clamp(1, 100);
             }
             if let Some(hr) = high_res_180x360
-                && state.printer_quality_modes
+                && state.can_use_quality_modes()
                 && state.target_dpi() == 180
             {
                 let old_dpi = state.preview_render_dpi();

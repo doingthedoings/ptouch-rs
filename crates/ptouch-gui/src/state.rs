@@ -1181,16 +1181,61 @@ impl AppState {
             return;
         }
         let old_preview_dpi = self.preview_render_dpi();
+        let old_h_mm = self.printable_height_mm();
         self.design_dpi = dpi;
         if !self.printer_connected {
             self.preview_uses_printer = false;
             self.update_tape_pixels();
+            let new_h_mm = self.printable_height_mm();
+            if (old_h_mm - new_h_mm).abs() > 1e-4 {
+                self.recenter_all_tracks_for_printable_height(old_h_mm, new_h_mm);
+            }
         }
         let new_preview_dpi = self.preview_render_dpi();
         self.rescale_zoom_for_dpi(old_preview_dpi, new_preview_dpi);
         self.mark_dirty();
         self.mark_all_tracks_dirty();
         self.print_preview.needs_refresh = true;
+    }
+
+    /// Keep existing tracks vertically centered when printable height shifts
+    /// due to toggling offline Design DPI (`180` ↔ `360`), without altering
+    /// manual label widths or horizontal layout.
+    fn recenter_all_tracks_for_printable_height(&mut self, old_h_mm: f64, new_h_mm: f64) {
+        if old_h_mm <= 0.0 || new_h_mm <= 0.0 {
+            return;
+        }
+        self.sync_active_track_out();
+        let shift_elements = |elements: &mut [LabelElement], track_old_h: f64, track_new_h: f64| {
+            let delta_y = (track_new_h - track_old_h) * 0.5;
+            for elem in elements.iter_mut() {
+                if let LabelElement::Object(obj) = elem {
+                    if obj.frame.height_mm > track_new_h {
+                        let scale = (track_new_h / obj.frame.height_mm).clamp(0.1, 1.0);
+                        obj.frame.height_mm *= scale;
+                        if let Some(cb) = &mut obj.content_box {
+                            cb.height_mm *= scale;
+                        }
+                    }
+                    let max_y = (track_new_h - obj.frame.height_mm).max(0.0);
+                    obj.frame.y_mm = (obj.frame.y_mm + delta_y).clamp(0.0, max_y);
+                }
+            }
+        };
+        let count = self.tracks.len();
+        for idx in 0..count {
+            let mult = if self.tracks[idx].joined_with_next && idx + 1 < count {
+                2.0
+            } else {
+                1.0
+            };
+            shift_elements(
+                &mut self.tracks[idx].elements,
+                old_h_mm * mult,
+                new_h_mm * mult,
+            );
+        }
+        self.sync_active_track_in();
     }
 
     pub fn document(&self) -> LabelDocument {
@@ -1983,10 +2028,18 @@ impl AppState {
         self.track_tape_width_px(self.active_track)
     }
 
+    /// True when the print quality selector (including `180×360 High-Res`)
+    /// should be available: either the connected printer supports quality
+    /// modes, or we are editing offline so the user can design at their
+    /// printer's `180×360` resolution without powering it on.
+    pub fn can_use_quality_modes(&self) -> bool {
+        self.printer_quality_modes || !self.printer_connected
+    }
+
     /// True when 180×360 DPI High-Res printing & preview mode is active on a
-    /// 180-DPI vertical printhead (e.g., PT-E560BT).
+    /// 180-DPI vertical printhead (e.g., PT-E560BT), online or offline.
     pub fn is_high_res_180x360(&self) -> bool {
-        self.printer_quality_modes
+        self.can_use_quality_modes()
             && self.target_dpi() == 180
             && self.print_quality == PrintQuality::HighRes
     }

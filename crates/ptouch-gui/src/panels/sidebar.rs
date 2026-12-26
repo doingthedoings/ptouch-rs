@@ -411,11 +411,8 @@ fn show_tape_section(ui: &mut egui::Ui, state: &mut AppState) {
     } else {
         "design"
     };
-    let dpi_text = if state.printer_quality_modes
-        && state.target_dpi() == 180
-        && state.print_quality == PrintQuality::HighRes
-    {
-        format!("Print: 180×360 DPI High-Res ({source})")
+    let dpi_text = if state.is_high_res_180x360() {
+        format!("Preview: 180×360 DPI High-Res ({source})")
     } else {
         format!("Preview: {} DPI ({source})", state.target_dpi())
     };
@@ -473,7 +470,7 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
         });
     }
 
-    if state.printer_quality_modes {
+    if state.can_use_quality_modes() {
         let is_180_head = state.target_dpi() == 180;
         let quality_label = |q: PrintQuality| match (is_180_head, q) {
             (true, PrintQuality::Standard) => "Standard (180×180 dpi)",
@@ -501,7 +498,6 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
                         .selectable_value(&mut state.print_quality, q, quality_label(q))
                         .changed()
                     {
-                        state.calibration_enabled = false;
                         state.rescale_zoom_for_dpi(old_preview_dpi, state.preview_render_dpi());
                         state.mark_all_tracks_dirty();
                         state.print_preview.needs_refresh = true;

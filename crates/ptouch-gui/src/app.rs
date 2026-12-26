@@ -113,6 +113,14 @@ impl PtouchApp {
         {
             app.state.status_message = format!("Cannot open {}: {error}", path.display());
         }
+        if std::env::var_os("PTOUCH_GUI_HIGH_RES").is_some()
+            && app.state.can_use_quality_modes()
+            && app.state.target_dpi() == 180
+        {
+            app.state.print_quality = ptouch_core::protocol::PrintQuality::HighRes;
+            app.state.mark_all_tracks_dirty();
+            app.state.print_preview.needs_refresh = true;
+        }
         if std::env::var_os("PTOUCH_GUI_OPEN_PRINT_PREVIEW").is_some() {
             app.state.print_preview.open = true;
             app.state.print_preview.needs_refresh = true;

@@ -400,7 +400,7 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
             let mut gui_note: Option<String> = None;
 
             if req.push_to_gui {
-                if req.cut_mode.is_some() || req.margin.is_some() {
+                if req.cut_mode.is_some() || req.margin.is_some() || req.high_res_180x360 {
                     let _ = send_request(&IpcRequest::SetPrintSettings {
                         cut_mode: req.cut_mode.clone(),
                         margin: req.margin.clone(),
@@ -422,7 +422,7 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
                     }
                     Err(err) => {
                         if req.launch_gui_if_closed {
-                            match launch_gui(Some(&saved_ptl)) {
+                            match launch_gui(Some(&saved_ptl), req.high_res_180x360) {
                                 Ok(bin) => {
                                     gui_launched = true;
                                     gui_note = Some(format!(
@@ -579,7 +579,7 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
                     Ok(IpcResponse::Ok { message, .. }) => message,
                     Ok(IpcResponse::Error { error }) => return Err(error),
                     Err(_) => {
-                        let bin = launch_gui(Some(path))?;
+                        let bin = launch_gui(Some(path), false)?;
                         format!("Launched {} with {}", bin.display(), path.display())
                     }
                 }
@@ -598,11 +598,11 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
                         Err(e) => return Err(e),
                     }
                 } else {
-                    let bin = launch_gui(None)?;
+                    let bin = launch_gui(None, false)?;
                     format!("Launched {}", bin.display())
                 }
             } else {
-                let bin = launch_gui(None)?;
+                let bin = launch_gui(None, false)?;
                 format!("Launched {}", bin.display())
             };
 
