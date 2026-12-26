@@ -699,9 +699,10 @@ pub fn show_font_picker_row(
             .selected_text(display_label)
             .width(combo_width)
             .truncate()
-            .height(340.0)
+            .height(360.0)
             .show_ui(ui, |ui| {
                 ui.set_min_width(310.0);
+                ui.set_min_height(330.0);
                 ui.horizontal(|ui| {
                     let hint = if allow_inherit {
                         "Search selection font..."
@@ -831,11 +832,18 @@ pub fn show_font_list_with_library(
         chosen = Some(None);
     }
 
+    const DROPDOWN_LIST_HEIGHT: f32 = 230.0;
     if pinned.is_empty() && others.is_empty() {
-        ui.label(
-            egui::RichText::new("No matching fonts")
-                .small()
-                .color(crate::theme::TEXT_MUTED),
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(296.0), DROPDOWN_LIST_HEIGHT),
+            egui::Sense::hover(),
+        );
+        ui.painter().text(
+            egui::pos2(rect.left() + 6.0, rect.top() + 18.0),
+            egui::Align2::LEFT_CENTER,
+            "No matching fonts",
+            egui::FontId::proportional(12.0),
+            crate::theme::TEXT_MUTED,
         );
         return chosen;
     }
@@ -929,9 +937,16 @@ pub fn show_font_list_with_library(
     }
 
     if !others.is_empty() {
+        let list_h = if pinned.is_empty() {
+            DROPDOWN_LIST_HEIGHT
+        } else {
+            (DROPDOWN_LIST_HEIGHT - (pinned.len() as f32 * row_height + 24.0)).clamp(120.0, DROPDOWN_LIST_HEIGHT)
+        };
         egui::ScrollArea::vertical()
             .id_salt(id_salt)
-            .max_height(230.0)
+            .min_scrolled_height(list_h)
+            .max_height(list_h)
+            .auto_shrink([false, false])
             .show_rows(ui, row_height, others.len(), |ui, range| {
                 ui.set_min_width(296.0);
                 for idx in range {
@@ -1114,6 +1129,7 @@ pub fn show_font_manager(ctx: &egui::Context, state: &mut crate::state::AppState
 
             egui::ScrollArea::vertical()
                 .id_salt("font_manager_scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if !pinned_list.is_empty() && filter_cat.is_none() {
                         let header = format!("Pinned Favorites ({})", pinned_list.len());
@@ -1381,5 +1397,45 @@ mod tests {
             lib.category_of("MyCustomBrandXYZ"),
             FontCategory::Uncategorized
         );
+    }
+
+    #[test]
+    fn empty_category_filter_does_not_collapse_font_list_height() {
+        let ctx = egui::Context::default();
+        let fonts = vec![
+            "DejaVuSans".to_string(),
+            "DejaVuSerif".to_string(),
+            "LiberationMono".to_string(),
+        ];
+        let mut lib = FontLibraryState::default();
+        let mut heights = Vec::new();
+        for filter in [None, Some(FontCategory::Uncategorized), None] {
+            lib.dropdown_filter = filter;
+            let mut measured = 0.0_f32;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = ui.vertical(|ui| {
+                        show_font_list_with_library(
+                            ui,
+                            "test_font_list",
+                            &fonts,
+                            &mut lib,
+                            Some("DejaVuSans"),
+                            "",
+                            false,
+                        );
+                    });
+                    measured = resp.response.rect.height();
+                });
+            });
+            out.textures_delta.clear();
+            heights.push(measured);
+        }
+        for (idx, h) in heights.iter().enumerate() {
+            assert!(
+                *h >= 220.0,
+                "frame {idx} collapsed to {h:.1}px (expected >= 220px)"
+            );
+        }
     }
 }
