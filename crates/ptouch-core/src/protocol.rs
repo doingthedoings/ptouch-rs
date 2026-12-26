@@ -282,6 +282,54 @@ pub fn cmd_send_raster_packbits(data: &[u8]) -> Vec<u8> {
     buf
 }
 
+/// Encode one raster line using Brother TIFF PackBits RLE compression
+/// (PT-E310BT/E510/E560BT Raster Command Reference §5 "M Select compression mode").
+///
+/// Runs of 2..=128 identical bytes emit `(1 - len) as i8 as u8` followed by the
+/// repeated byte; literal runs of 1..=128 bytes emit `(len - 1) as u8` followed
+/// by the bytes. If the encoded output exceeds `data.len()`, falls back to a
+/// single literal run (`[data.len() - 1, data...]`, `data.len() + 1` bytes).
+pub fn cmd_send_raster_tiff_rle(data: &[u8]) -> Vec<u8> {
+    if data.is_empty() {
+        return cmd_send_raster(data);
+    }
+    let mut encoded = Vec::with_capacity(data.len() + 2);
+    let mut i = 0;
+    while i < data.len() {
+        let mut run = 1;
+        while i + run < data.len() && run < 128 && data[i + run] == data[i] {
+            run += 1;
+        }
+        if run >= 2 {
+            encoded.push((1_i16 - run as i16) as i8 as u8);
+            encoded.push(data[i]);
+            i += run;
+        } else {
+            let start = i;
+            i += 1;
+            while i < data.len() && (i - start) < 128 {
+                if i + 1 < data.len() && data[i] == data[i + 1] {
+                    break;
+                }
+                i += 1;
+            }
+            let lit_len = i - start;
+            encoded.push((lit_len - 1) as u8);
+            encoded.extend_from_slice(&data[start..i]);
+        }
+    }
+    if encoded.len() > data.len() {
+        return cmd_send_raster_packbits(data);
+    }
+    let total_len = encoded.len() as u16;
+    let mut buf = Vec::with_capacity(3 + encoded.len());
+    buf.push(0x47); // G
+    buf.push((total_len & 0xFF) as u8);
+    buf.push((total_len >> 8) as u8);
+    buf.extend_from_slice(&encoded);
+    buf
+}
+
 /// Construct the page flags / margin command.
 ///
 /// Sends ESC i d followed by 2 bytes for the margin value (little-endian).
@@ -419,54 +467,47 @@ pub(crate) fn build_print_page(
     } else {
         opts.cut_mode
     };
-    let effective_chain = if flags.contains(DeviceFlags::HOST_CUT_MODE)
-        && effective_cut_mode == CutMode::FullCutEach
-    {
-        false
-    } else {
-        opts.chain_print
-    };
+    let is_host_cut = flags.contains(DeviceFlags::HOST_CUT_MODE);
+    let effective_chain = opts.chain_print;
 
     if flags.contains(DeviceFlags::USE_INFO_CMD) {
         let mut info = cmd_info(opts.media_width, line_count, flags);
         if tze_page {
             info[11] = u8::from(next_page);
         }
-        // HOST_CUT_MODE multi-page batches: intermediate pages declare
-        // n9=1 ("other pages") so ESC i K bit 3 ("no chain printing: feed
-        // and cut after the LAST page") does not fire after every page.
-        // Only the final page (or FullCutEach pages) keeps n9=2 ("last page").
-        if flags.contains(DeviceFlags::HOST_CUT_MODE) && effective_chain {
-            info[11] = 1;
+        // HOST_CUT_MODE (PT-E560BT Raster Command Reference §5 ESC i z):
+        // - High-Res (180×360) requires n1 valid flags 0x06 (Media type + Media
+        //   width) and n2 = 0x09 (Laminated tape, High-resolution printing).
+        // - Intermediate pages in multi-page batches declare n9 = 1 ("other
+        //   pages") and finalize with 0x0C; only the last page sends n9 = 2
+        //   and 0x1A.
+        if is_host_cut {
+            if quality == PrintQuality::HighRes {
+                info[3] = 0x06;
+                info[4] = 0x09;
+            }
+            if effective_chain {
+                info[11] = 1;
+            }
         }
         job.push(info);
     }
 
-    if is_d460bt {
-        // HOST_CUT_MODE devices get the documented trailing margin so the
-        // cut line clears the text (default 24 dots ≈ 3.4 mm); legacy
-        // D460BT/D610BT keep the upstream 1-dot value untouched.
-        let base_margin = if flags.contains(DeviceFlags::HOST_CUT_MODE) {
-            opts.trailing_margin_dots
-                .unwrap_or(HOST_CUT_TRAILING_MARGIN_DOTS)
-        } else {
-            1
-        };
-        let margin_dots = if host_hires && quality == PrintQuality::HighRes {
-            base_margin.saturating_mul(2)
-        } else {
-            base_margin
-        };
-        job.push(cmd_d460bt_magic(margin_dots));
+    if is_d460bt && !is_host_cut {
+        job.push(cmd_d460bt_magic(1));
     }
 
-    if flags.contains(DeviceFlags::HOST_CUT_MODE) {
+    if is_host_cut {
         let no_cut = effective_cut_mode == CutMode::NoCut;
         let half_cut = matches!(
             effective_cut_mode,
             CutMode::HalfCutCoil | CutMode::FullCutEach
         );
-        let m_byte = if !no_cut && !effective_chain {
+        // Mode 2 (FullCutEach): auto-cut ON on every page (intermediate + final)
+        // while keeping n9 = 1 + 0x0C on intermediate pages per Brother §6.4 and
+        // hardware-verified Mode 2 DOE.
+        let m_byte = if !no_cut && (!effective_chain || effective_cut_mode == CutMode::FullCutEach)
+        {
             0x40
         } else {
             0x00
@@ -485,6 +526,21 @@ pub(crate) fn build_print_page(
             | (half_cut as u8) << 2
             | ((quality == PrintQuality::Draft) as u8);
         job.push(vec![0x1b, 0x69, 0x4b, k_byte]);
+
+        // Official PT-E560BT order (manual §2.1 & §2.2.3): ESC i d margin
+        // right after ESC i K, followed by M 0x02 (TIFF PackBits compression)
+        // which both compresses high-res rasters 3-6x and legally enables 0x5A
+        // zero-raster lines.
+        let base_margin = opts
+            .trailing_margin_dots
+            .unwrap_or(HOST_CUT_TRAILING_MARGIN_DOTS);
+        let margin_dots = if host_hires && quality == PrintQuality::HighRes {
+            base_margin.saturating_mul(2)
+        } else {
+            base_margin
+        };
+        job.push(cmd_page_flags(margin_dots));
+        job.push(cmd_enable_packbits());
     }
 
     if tze_page {
@@ -503,14 +559,14 @@ pub(crate) fn build_print_page(
         job.push(cmd_precut(true));
     }
 
-    if is_d460bt && opts.chain_print && !flags.contains(DeviceFlags::HOST_CUT_MODE) {
+    if is_d460bt && opts.chain_print && !is_host_cut {
         // HOST_CUT_MODE devices set chain state through ESC i K in the block
         // above; this legacy command would re-send ESC i K 00 00 and clear
-        // the half-cut (perforation) bit.
+        // the half-cut bit.
         job.push(cmd_d460bt_chain());
     }
 
-    if use_packbits {
+    if use_packbits && !is_host_cut {
         job.push(cmd_enable_packbits());
     }
 
@@ -518,6 +574,8 @@ pub(crate) fn build_print_page(
         for _ in 0..repeat {
             if rasterline_is_blank(line) {
                 job.push(cmd_line_feed());
+            } else if is_host_cut {
+                job.push(cmd_send_raster_tiff_rle(line));
             } else if use_packbits {
                 job.push(cmd_send_raster_packbits(line));
             } else {
@@ -571,15 +629,53 @@ mod tests {
                 ..Default::default()
             },
         );
-        // Standard: ESC i K = 0x0C (bit 3 no-chain + bit 2 half-cut), margin = 24 dots (0x18).
+        // Standard: ESC i z n1=0x00 n2=0x00, ESC i K = 0x0C, margin = 24 dots, M 0x02 TIFF.
         assert!(std_job.contains(&vec![0x1b, 0x69, 0x4b, 0x0c]));
-        assert!(std_job.contains(&vec![0x1b, 0x69, 0x64, 24, 0, 0x4d, 0]));
-        // High-Res (180x360): ESC i K = 0x4C (+ bit 6 = 0x40), margin = 48 dots (0x30).
+        assert!(std_job.contains(&vec![0x1b, 0x69, 0x64, 24, 0]));
+        assert!(std_job.contains(&vec![0x4d, 0x02]));
+        let std_info = std_job
+            .iter()
+            .find(|c| c.starts_with(&[0x1b, 0x69, 0x7a]))
+            .unwrap();
+        assert_eq!((std_info[3], std_info[4]), (0x00, 0x00));
+
+        // High-Res (180x360): ESC i z n1=0x06 n2=0x09 (manual p. 37),
+        // ESC i K = 0x4C (+ bit 6 = 0x40), margin = 48 dots (0x30), M 0x02 TIFF.
         assert!(hires_job.contains(&vec![0x1b, 0x69, 0x4b, 0x4c]));
-        assert!(hires_job.contains(&vec![0x1b, 0x69, 0x64, 48, 0, 0x4d, 0]));
-        // High-Res preserves genuine caller raster lines (no naive 2x duplication).
-        let hires_rasters = hires_job.iter().filter(|c| c.first() == Some(&0x47)).count();
-        assert_eq!(hires_rasters, 100);
+        assert!(hires_job.contains(&vec![0x1b, 0x69, 0x64, 48, 0]));
+        assert!(hires_job.contains(&vec![0x4d, 0x02]));
+        let hires_info = hires_job
+            .iter()
+            .find(|c| c.starts_with(&[0x1b, 0x69, 0x7a]))
+            .unwrap();
+        assert_eq!((hires_info[3], hires_info[4]), (0x06, 0x09));
+
+        // High-Res preserves genuine caller raster lines (no naive 2x duplication)
+        // and compresses solid 16-byte runs via TIFF PackBits RLE (5 bytes vs 19).
+        let hires_rasters: Vec<&Vec<u8>> = hires_job
+            .iter()
+            .filter(|c| c.first() == Some(&0x47))
+            .collect();
+        assert_eq!(hires_rasters.len(), 100);
+        assert_eq!(hires_rasters[0], &vec![0x47, 0x02, 0x00, 0xf1, 0xff]);
+    }
+
+    #[test]
+    fn tiff_packbits_rle_matches_brother_manual_page_44_example() {
+        let input = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x22, 0x23, 0xba, 0xbf, 0xa2,
+            0x22, 0x2b,
+        ];
+        let cmd = cmd_send_raster_tiff_rle(&input);
+        assert_eq!(
+            cmd,
+            vec![
+                0x47, 0x0b, 0x00, // G, len = 11
+                0xf9, 0x00, // 8x 0x00
+                0xff, 0x22, // 2x 0x22
+                0x05, 0x23, 0xba, 0xbf, 0xa2, 0x22, 0x2b, // 6 literals
+            ]
+        );
     }
 
     #[test]
@@ -651,23 +747,21 @@ mod tests {
                 ..Default::default()
             },
         );
-        // Brother E560BT driver sequence: ESC i M 0x40 (auto-cut on),
-        // ESC i A 0x01 (cut each label), ESC i K 0x0C (half-cut + no chain)
-        // — after the D460BT magic and before the raster lines; the job
-        // still ends with eject+cut.
-        let magic = job
-            .iter()
-            .position(|c| *c == [0x1b, 0x69, 0x64, 0x18, 0x00, 0x4d, 0x00]);
+        // Official Brother PT-E560BT driver sequence (§2.1 & §2.2.3):
+        // ESC i M 0x40, ESC i A 0x01, ESC i K 0x0C, ESC i d margin, M 0x02 TIFF.
         let m = job.iter().position(|c| *c == [0x1b, 0x69, 0x4d, 0x40]);
         let a = job.iter().position(|c| *c == [0x1b, 0x69, 0x41, 0x01]);
         let k = job.iter().position(|c| *c == [0x1b, 0x69, 0x4b, 0x0c]);
-        assert!(magic.is_some(), "D460BT magic missing");
+        let d = job.iter().position(|c| *c == [0x1b, 0x69, 0x64, 0x18, 0x00]);
+        let tiff = job.iter().position(|c| *c == [0x4d, 0x02]);
         assert!(m.is_some(), "ESC i M 0x40 (auto-cut on) missing");
         assert!(a.is_some(), "ESC i A 0x01 (cut each label) missing");
         assert!(k.is_some(), "ESC i K 0x0C (half-cut, no chain) missing");
-        assert!(magic < m && m < a && a < k);
+        assert!(d.is_some(), "ESC i d margin missing");
+        assert!(tiff.is_some(), "M 0x02 TIFF compression missing");
+        assert!(m < a && a < k && k < d && d < tiff);
         assert_eq!(*job.last().unwrap(), [0x1a]);
-        assert!(k < Some(job.len() - 1), "mode commands must precede raster/finalize");
+        assert!(tiff < Some(job.len() - 1), "mode commands must precede raster/finalize");
     }
 
     #[test]
@@ -744,7 +838,8 @@ mod tests {
     fn host_cut_mode_variants_emit_verified_cut_bytes() {
         let flags = crate::device::find_device(0x04f9, 0x2203).unwrap().flags;
 
-        // Mode 2 (FullCutEach): even with chain_print=true, finalizes every page with 1A + M40 + n9=2.
+        // Mode 2 (FullCutEach): intermediate page sends M=0x40 (auto-cut ON)
+        // with n9=1 and 0x0C so multi-page jobs follow Brother §6.4 cleanly.
         let full_cut = build_print_job(
             &[vec![0xff; 16]],
             flags,
@@ -756,11 +851,17 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(full_cut.contains(&vec![0x1b, 0x69, 0x64, 14, 0, 0x4d, 0x00]));
+        assert!(full_cut.contains(&vec![0x1b, 0x69, 0x64, 14, 0]));
+        assert!(full_cut.contains(&vec![0x4d, 0x02]));
         assert!(full_cut.contains(&vec![0x1b, 0x69, 0x4d, 0x40]));
         assert!(full_cut.contains(&vec![0x1b, 0x69, 0x41, 0x01]));
         assert!(full_cut.contains(&vec![0x1b, 0x69, 0x4b, 0x0c]));
-        assert_eq!(*full_cut.last().unwrap(), [0x1a]);
+        let fc_info = full_cut
+            .iter()
+            .find(|c| c.starts_with(&[0x1b, 0x69, 0x7a]))
+            .unwrap();
+        assert_eq!(fc_info[11], 1);
+        assert_eq!(*full_cut.last().unwrap(), [0x0c]);
 
         // Mode 3 (ContinuousStrip): A=0x00, K=0x08 (half-cut OFF, cut-at-end ON).
         let strip_mid = build_print_job(

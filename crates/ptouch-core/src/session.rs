@@ -623,6 +623,17 @@ impl<T: Transport> PrinterSession<T> {
                 self.profile.name.to_string(),
             ));
         }
+        // Brother PT-E310BT/E510/E560BT Raster Command Reference p. 37:
+        // "PT-E510 / E560BT support high-resolution printing only on laminated tape."
+        if self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
+            && opts.quality == protocol::PrintQuality::HighRes
+            && let Some(status) = &self.status
+            && status.media_type != 0x01
+        {
+            return Err(PtouchError::UnsupportedOperation(
+                "180x360 High-Res requires Laminated tape on PT-E560BT; switch to 180x180 Standard or load Laminated tape",
+            ));
+        }
 
         if self.profile.dialect == Dialect::P300Bt {
             let status = self.status.as_ref().ok_or(PtouchError::NotInitialized)?;
@@ -3064,5 +3075,24 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, PtouchError::UnsupportedQuality(_)));
+
+        // Non-laminated tape (e.g. Flexible ID = 0x14) must reject HighRes before sending bytes.
+        let mut flex_reply = init_reply;
+        flex_reply[11] = 0x14;
+        session.transport.status_reply.set(Some(flex_reply));
+        session.init().unwrap();
+        session.transport.writes.borrow_mut().clear();
+        let err = session
+            .print_raster(
+                &[vec![0xFF; 16]],
+                false,
+                false,
+                false,
+                false,
+                protocol::PrintQuality::HighRes,
+            )
+            .unwrap_err();
+        assert!(matches!(err, PtouchError::UnsupportedOperation(_)));
+        assert!(session.transport.writes.borrow().is_empty());
     }
 }

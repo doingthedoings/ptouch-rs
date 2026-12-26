@@ -739,6 +739,31 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                             .small()
                             .color(crate::theme::TEXT_SECONDARY),
                     );
+                    let non_lam_media = state.is_high_res_180x360().then(|| {
+                        state
+                            .preview_status
+                            .as_ref()
+                            .filter(|s| s.media_type != 0x01)
+                            .map(|s| s.media_type_name().to_string())
+                    }).flatten();
+                    if let Some(media_name) = non_lam_media {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                crate::theme::WARNING,
+                                format!(
+                                    "180×360 High-Res requires Laminated tape (loaded: {media_name})."
+                                ),
+                            );
+                            if ui.small_button("Switch to 180×180 Standard").clicked() {
+                                let old_dpi = state.preview_render_dpi();
+                                state.print_quality = ptouch_core::protocol::PrintQuality::Standard;
+                                state.rescale_zoom_for_dpi(old_dpi, state.preview_render_dpi());
+                                state.mark_all_tracks_dirty();
+                                state.print_preview.needs_refresh = true;
+                            }
+                        });
+                    }
                 });
 
             ui.add_space(6.0);
