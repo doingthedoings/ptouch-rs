@@ -90,6 +90,44 @@ impl LabelBitmap {
         self.data.fill(0);
     }
 
+    /// Downsample ONLY the vertical axis by 2× (from `2 * target_height` to
+    /// `target_height`) while preserving every horizontal column at full
+    /// resolution. Used for 180×360 DPI High-Res printing on 128-dot heads
+    /// (such as PT-E560BT): preserves 1-pixel horizontal lines while maintaining
+    /// exact 50% tonal density on dithered / halftone regions.
+    pub fn downsample_vertical_2x(&self, target_height: u32) -> LabelBitmap {
+        let w = self.width;
+        let h = target_height.max(1);
+        let mut out = LabelBitmap::new(w, h);
+        for y in 0..h {
+            let sy0 = y.saturating_mul(2);
+            let sy1 = sy0 + 1;
+            for x in 0..w {
+                let p0 = self.get_pixel(x, sy0);
+                let p1 = self.get_pixel(x, sy1);
+                let on = match (p0, p1) {
+                    (true, true) => true,
+                    (false, false) => false,
+                    (true, false) | (false, true) => {
+                        // Preserve isolated 1px strokes, otherwise checkerboard-average
+                        // so dither/halftone gradients stay balanced instead of darkening.
+                        let above = sy0 > 0 && self.get_pixel(x, sy0 - 1);
+                        let below = sy1 + 1 < self.height && self.get_pixel(x, sy1 + 1);
+                        if !above && !below {
+                            true
+                        } else {
+                            ((x ^ y) & 1) == 0
+                        }
+                    }
+                };
+                if on {
+                    out.set_pixel(x, y, true);
+                }
+            }
+        }
+        out
+    }
+
     /// Horizontally concatenate two bitmaps. The heights must match, or
     /// the shorter one is centered vertically within the taller one.
     pub fn append(&self, other: &LabelBitmap) -> LabelBitmap {

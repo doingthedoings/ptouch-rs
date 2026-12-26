@@ -405,7 +405,15 @@ fn show_tape_section(ui: &mut egui::Ui, state: &mut AppState) {
     } else {
         "design"
     };
-    ui.label(format!("Preview: {} DPI ({source})", state.target_dpi()));
+    let dpi_text = if state.printer_quality_modes
+        && state.target_dpi() == 180
+        && state.print_quality == PrintQuality::HighRes
+    {
+        format!("Print: 180×360 DPI High-Res ({source})")
+    } else {
+        format!("Preview: {} DPI ({source})", state.target_dpi())
+    };
+    ui.label(dpi_text);
     ui.small(format!("Printable height: {:.2} mm", state.printable_height_mm()))
         .on_hover_text("The printable area is narrower than the nominal tape. Layout Y coordinates start at its top edge.");
     if !state.printer_connected
@@ -457,26 +465,42 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
     }
 
     if state.printer_quality_modes {
-        let quality_label = |q: PrintQuality| match q {
-            PrintQuality::Standard => "Standard",
-            PrintQuality::HighRes => "High resolution",
-            PrintQuality::Draft => "Draft (high speed)",
+        let is_180_head = state.target_dpi() == 180;
+        let quality_label = |q: PrintQuality| match (is_180_head, q) {
+            (true, PrintQuality::Standard) => "Standard (180×180 dpi)",
+            (true, PrintQuality::HighRes) => "High-Res (180×360 dpi)",
+            (true, PrintQuality::Draft) => "Standard (180×180 dpi)",
+            (false, PrintQuality::Standard) => "Standard",
+            (false, PrintQuality::HighRes) => "High resolution",
+            (false, PrintQuality::Draft) => "Draft (high speed)",
+        };
+        let options: &[PrintQuality] = if is_180_head {
+            &[PrintQuality::Standard, PrintQuality::HighRes]
+        } else {
+            &[
+                PrintQuality::Standard,
+                PrintQuality::HighRes,
+                PrintQuality::Draft,
+            ]
         };
         egui::ComboBox::from_label("Quality")
             .selected_text(quality_label(state.print_quality))
             .show_ui(ui, |ui| {
-                for q in [
-                    PrintQuality::Standard,
-                    PrintQuality::HighRes,
-                    PrintQuality::Draft,
-                ] {
+                for &q in options {
                     if ui
                         .selectable_value(&mut state.print_quality, q, quality_label(q))
                         .changed()
                     {
                         state.calibration_enabled = false;
+                        state.print_preview.needs_refresh = true;
                     }
                 }
+            })
+            .response
+            .on_hover_text(if is_180_head {
+                "PT-E560BT has a 128-dot (180 dpi) vertical head and supports 360 dpi along the tape length in High-Res mode (ESC i K bit 6)."
+            } else {
+                "Select printer feed resolution quality mode"
             });
     }
     show_calibration(ui, state);

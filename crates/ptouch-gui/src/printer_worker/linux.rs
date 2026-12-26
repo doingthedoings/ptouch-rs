@@ -61,7 +61,8 @@ fn connection(info: PrinterInfo) -> Result<PrinterResponse, String> {
         media_type: status.media_type_name().into(),
         max_px: info.raster_width_px,
         dpi: info.dpi,
-        quality_modes: false,
+        quality_modes: info.flags.contains(ptouch_core::DeviceFlags::HOST_CUT_MODE)
+            || info.flags.contains(ptouch_core::DeviceFlags::LEGACY_HIRES),
         tape_width_px,
         preview_status: Some(status),
     })

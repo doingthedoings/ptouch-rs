@@ -220,7 +220,8 @@ fn poll_usb(target: &PrinterTarget) -> Result<PrinterResponse, String> {
     let mut dev = open_usb(target).map_err(|e| e.to_string())?;
     let max_px = dev.max_px();
     let dpi = dev.device_info().dpi;
-    let quality_modes = dev.flags().contains(DeviceFlags::LEGACY_HIRES);
+    let quality_modes = dev.flags().contains(DeviceFlags::LEGACY_HIRES)
+        || dev.flags().contains(DeviceFlags::HOST_CUT_MODE);
     let model_name = dev.device_info().name.to_string();
     if dev.flags().contains(DeviceFlags::E550W_RASTER) {
         let info = dev.device_info().clone();

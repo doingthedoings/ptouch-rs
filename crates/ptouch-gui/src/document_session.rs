@@ -247,15 +247,22 @@ fn same_saved_content(current: &ObjectContent, saved: &ObjectContent) -> bool {
                 path,
                 image_data,
                 preserve_alpha,
+                tone,
                 ..
             },
             ObjectContent::Image {
                 path: saved_path,
                 image_data: saved_data,
                 preserve_alpha: saved_alpha,
+                tone: saved_tone,
                 ..
             },
-        ) => path == saved_path && image_data == saved_data && preserve_alpha == saved_alpha,
+        ) => {
+            path == saved_path
+                && image_data == saved_data
+                && preserve_alpha == saved_alpha
+                && tone == saved_tone
+        }
         _ => current == saved,
     }
 }

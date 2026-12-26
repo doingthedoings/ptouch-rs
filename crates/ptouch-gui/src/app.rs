@@ -592,6 +592,11 @@ impl PtouchApp {
 
     /// Render a `LabelDocument` (returning 1 strip, or 2 strips when `joined`
     /// is true) with calibration into printer raster lines.
+    ///
+    /// When `PrintQuality::HighRes` is active on a 180-DPI head printer
+    /// (e.g. PT-E560BT in 180×360 DPI mode), renders at 360 DPI and downsamples
+    /// ONLY the vertical axis 2:1 to preserve genuine 360-DPI horizontal detail
+    /// along the tape feed direction.
     fn render_doc_strips_for_print(
         &mut self,
         doc: &ptouch_render::document::LabelDocument,
@@ -600,26 +605,40 @@ impl PtouchApp {
         margins_mm: (f64, f64),
         joined: bool,
     ) -> Result<Vec<Vec<Vec<u8>>>, String> {
-        let dpi = self.state.target_dpi();
+        let base_dpi = self.state.target_dpi();
         let single_px = self.state.tape_width_px;
         let render_px = if joined {
             single_px.saturating_mul(2)
         } else {
             single_px
         };
+        let high_res_180x360 = self.state.printer_quality_modes
+            && base_dpi == 180
+            && self.state.print_quality == ptouch_core::protocol::PrintQuality::HighRes;
+        let (render_dpi, render_h_px) = if high_res_180x360 {
+            (360u16, render_px.saturating_mul(2))
+        } else {
+            (base_dpi, render_px)
+        };
         let rendered = ptouch_render::document::render_document_with_margins(
             doc,
-            render_px,
-            dpi,
+            render_h_px,
+            render_dpi,
             &mut self.renderer,
             manual_width_mm,
             margins_mm.0,
             margins_mm.1,
         )
         .map_err(|e| e.to_string())?;
-        let bitmap = rendered
+        let raw_bitmap = rendered
             .bitmap
             .ok_or_else(|| "The label has no printable pixels.".to_string())?;
+        let bitmap = if high_res_180x360 {
+            raw_bitmap.downsample_vertical_2x(render_px)
+        } else {
+            raw_bitmap
+        };
+        let feed_dpi = if high_res_180x360 { 360 } else { base_dpi };
         let strips = if joined {
             let (top, bot) = split_double_height_bitmap(&bitmap, single_px);
             vec![top, bot]
@@ -634,7 +653,7 @@ impl PtouchApp {
                     .output_range
                     .range()
                     .map_err(|e| e.to_string())?;
-                ptouch_render::output_range::apply_output_range(&strip, dpi, range)
+                ptouch_render::output_range::apply_output_range(&strip, feed_dpi, range)
                     .map_err(|e| e.to_string())?
             } else {
                 std::borrow::Cow::Borrowed(&strip)
@@ -642,7 +661,7 @@ impl PtouchApp {
             let calibrated = if self.state.calibration_enabled {
                 ptouch_render::calibration::apply_calibration(
                     &cropped,
-                    dpi,
+                    feed_dpi,
                     Some(self.state.calibration.offset_mm),
                 )
                 .map_err(|e| e.to_string())?
@@ -1317,9 +1336,37 @@ fn clipboard_shortcuts(ctx: &egui::Context, state: &mut AppState) {
                 .iter()
                 .any(|e| matches!(e, egui::Event::Paste(_)))
     });
-    if pasted && !state.clipboard_elements.is_empty() {
-        state.paste_from_clipboard_at_pointer();
+    if pasted {
+        if let Some(png_bytes) = try_read_clipboard_image_png() {
+            state.paste_image_bytes_at_pointer(png_bytes);
+        } else if !state.clipboard_elements.is_empty() {
+            state.paste_from_clipboard_at_pointer();
+        }
     }
+}
+
+/// On Linux, attempt to read a PNG image directly from the Wayland/X11 system
+/// clipboard so `Ctrl+V` pastes screenshots or copied images onto the active label.
+fn try_read_clipboard_image_png() -> Option<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        for (prog, args) in [
+            ("wl-paste", &["--no-newline", "--type", "image/png"][..]),
+            ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"][..]),
+        ] {
+            if let Ok(out) = std::process::Command::new(prog)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                && out.status.success()
+                && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n")
+            {
+                return Some(out.stdout);
+            }
+        }
+    }
+    None
 }
 
 /// Register fallback fonts for CJK text and emoji rendering.

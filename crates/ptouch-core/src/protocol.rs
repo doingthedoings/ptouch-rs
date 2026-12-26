@@ -369,18 +369,31 @@ pub(crate) fn build_print_page(
     let use_packbits = flags.contains(DeviceFlags::RASTER_PACKBITS);
     let is_d460bt = flags.contains(DeviceFlags::D460BT_MAGIC);
 
-    // Quality modes change the feed resolution along the tape. Keep the
-    // physical length by duplicating lines (high resolution) or dropping
-    // every other line (draft).
-    let quality = if flags.contains(DeviceFlags::LEGACY_HIRES) {
+    // Quality modes change the feed resolution along the tape.
+    // - LEGACY_HIRES (PT-9500PC/9700PC): duplicates or drops 1:1 raster lines.
+    // - HOST_CUT_MODE (PT-E560BT): supports 180x360 DPI High-Res via ESC i K
+    //   bit 6 (0x40); callers supply genuine 360-DPI horizontal columns directly
+    //   (repeat = 1) and trailing margin dots double to keep physical length.
+    let legacy_hires = flags.contains(DeviceFlags::LEGACY_HIRES);
+    let host_hires = flags.contains(DeviceFlags::HOST_CUT_MODE);
+    let quality = if legacy_hires {
         opts.quality
+    } else if host_hires {
+        match opts.quality {
+            PrintQuality::HighRes => PrintQuality::HighRes,
+            PrintQuality::Standard | PrintQuality::Draft => PrintQuality::Standard,
+        }
     } else {
         PrintQuality::Standard
     };
-    let (repeat, step) = match quality {
-        PrintQuality::Standard => (1, 1),
-        PrintQuality::HighRes => (2, 1),
-        PrintQuality::Draft => (1, 2),
+    let (repeat, step) = if legacy_hires {
+        match quality {
+            PrintQuality::Standard => (1, 1),
+            PrintQuality::HighRes => (2, 1),
+            PrintQuality::Draft => (1, 2),
+        }
+    } else {
+        (1, 1)
     };
     let selected: Vec<&Vec<u8>> = lines.iter().step_by(step).collect();
     let tze_page = flags.uses_tze_page_settings();
@@ -433,11 +446,16 @@ pub(crate) fn build_print_page(
         // HOST_CUT_MODE devices get the documented trailing margin so the
         // cut line clears the text (default 24 dots ≈ 3.4 mm); legacy
         // D460BT/D610BT keep the upstream 1-dot value untouched.
-        let margin_dots = if flags.contains(DeviceFlags::HOST_CUT_MODE) {
+        let base_margin = if flags.contains(DeviceFlags::HOST_CUT_MODE) {
             opts.trailing_margin_dots
                 .unwrap_or(HOST_CUT_TRAILING_MARGIN_DOTS)
         } else {
             1
+        };
+        let margin_dots = if host_hires && quality == PrintQuality::HighRes {
+            base_margin.saturating_mul(2)
+        } else {
+            base_margin
         };
         job.push(cmd_d460bt_magic(margin_dots));
     }
@@ -526,6 +544,43 @@ pub fn rasterline_is_blank(line: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn e560bt_high_res_sets_esc_i_k_bit6_and_doubles_trailing_margin_dots() {
+        let flags = crate::device::PT_E560BT.flags;
+        let lines = vec![vec![0xff; 16]; 100];
+        let std_job = build_print_job(
+            &lines,
+            flags,
+            &JobOptions {
+                media_width: 24,
+                cut_mode: CutMode::HalfCutCoil,
+                trailing_margin_dots: Some(24),
+                quality: PrintQuality::Standard,
+                ..Default::default()
+            },
+        );
+        let hires_job = build_print_job(
+            &lines,
+            flags,
+            &JobOptions {
+                media_width: 24,
+                cut_mode: CutMode::HalfCutCoil,
+                trailing_margin_dots: Some(24),
+                quality: PrintQuality::HighRes,
+                ..Default::default()
+            },
+        );
+        // Standard: ESC i K = 0x0C (bit 3 no-chain + bit 2 half-cut), margin = 24 dots (0x18).
+        assert!(std_job.contains(&vec![0x1b, 0x69, 0x4b, 0x0c]));
+        assert!(std_job.contains(&vec![0x1b, 0x69, 0x64, 24, 0, 0x4d, 0]));
+        // High-Res (180x360): ESC i K = 0x4C (+ bit 6 = 0x40), margin = 48 dots (0x30).
+        assert!(hires_job.contains(&vec![0x1b, 0x69, 0x4b, 0x4c]));
+        assert!(hires_job.contains(&vec![0x1b, 0x69, 0x64, 48, 0, 0x4d, 0]));
+        // High-Res preserves genuine caller raster lines (no naive 2x duplication).
+        let hires_rasters = hires_job.iter().filter(|c| c.first() == Some(&0x47)).count();
+        assert_eq!(hires_rasters, 100);
+    }
 
     #[test]
     fn e550w_jobs_set_media_cut_state_and_compression_explicitly() {

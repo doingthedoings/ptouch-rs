@@ -1674,6 +1674,7 @@ impl AppState {
                 bitmap: Some(layer.ink),
                 preserve_alpha: true,
                 coverage: layer.coverage.map(Box::new),
+                tone: Default::default(),
             };
             let ObjectContent::Image {
                 bitmap: Some(bitmap),
@@ -2301,6 +2302,38 @@ impl AppState {
                 ""
             }
         );
+        true
+    }
+
+    /// Paste raw PNG bytes from the system clipboard as a new image at the
+    /// mouse pointer on the hovered (or active) label.
+    pub fn paste_image_bytes_at_pointer(&mut self, png_bytes: Vec<u8>) -> bool {
+        let target_pos = self.last_canvas_pointer_mm;
+        if let Some((track_idx, _, _)) = target_pos
+            && track_idx < self.tracks.len()
+            && track_idx != self.active_track
+            && !self.is_track_absorbed_by_prev(track_idx)
+        {
+            self.activate_track(track_idx);
+        }
+        if !self.add_image_bytes(None, png_bytes) {
+            return false;
+        }
+        if let Some((_, px, py)) = target_pos
+            && let Some(idx) = self.selected_element
+        {
+            let max_h = self.printable_height_mm();
+            if let Some(obj) = self.elements.get_mut(idx).and_then(|e| e.as_object_mut()) {
+                obj.frame.x_mm = px.max(0.0);
+                obj.frame.y_mm = (py - obj.frame.height_mm * 0.5)
+                    .clamp(0.0, (max_h - obj.frame.height_mm).max(0.0));
+            }
+            if self.custom_margins {
+                self.enforce_custom_margins();
+            }
+            self.mark_dirty();
+        }
+        self.status_message = "Pasted image from clipboard (adjust Shading & Blackpoint on the right)".into();
         true
     }
 
@@ -4232,6 +4265,7 @@ mod tests {
             bitmap: None,
             preserve_alpha: true,
             coverage: None,
+            tone: Default::default(),
         };
         for element in &mut state.elements[..2] {
             element

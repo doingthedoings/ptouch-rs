@@ -13,6 +13,7 @@ use std::path::Path;
 
 use image::imageops::FilterType;
 use image::{DynamicImage, GrayImage};
+use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::bitmap::LabelBitmap;
@@ -21,29 +22,131 @@ use crate::bitmap::LabelBitmap;
 // Public types
 // ---------------------------------------------------------------------------
 
-/// Binarization algorithm selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Binarization / shading algorithm selection for converting images to 1-bit thermal ink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BinarizeMode {
     /// Automatically choose between threshold and dithering based on
     /// histogram analysis.
     #[default]
     Auto,
-    /// Otsu's threshold -- best for text, line art, barcodes.
+    /// Fixed or Otsu blackpoint threshold — best for logos, text, line art, barcodes.
     Threshold,
-    /// Floyd-Steinberg dithering -- best for photos and gradients.
+    /// Floyd-Steinberg error-diffusion dithering — smooth photos and gradients.
     Dither,
+    /// Atkinson error-diffusion dithering — high-contrast crisp thermal-printer look.
+    Atkinson,
+    /// 45° clustered-dot halftone screen — classic newspaper/print dot shading.
+    Halftone,
+    /// 4×4 Bayer ordered dither — crisp geometric crosshatch shading.
+    Bayer,
+}
+
+impl BinarizeMode {
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::Threshold,
+        Self::Dither,
+        Self::Atkinson,
+        Self::Halftone,
+        Self::Bayer,
+    ];
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Threshold => "Threshold (Clip)",
+            Self::Dither => "Floyd-Steinberg",
+            Self::Atkinson => "Atkinson Dither",
+            Self::Halftone => "Halftone Dots",
+            Self::Bayer => "Bayer 4×4",
+        }
+    }
+}
+
+pub const DEFAULT_HALFTONE_CELL: u8 = 4;
+
+pub(crate) fn default_halftone_cell() -> u8 {
+    DEFAULT_HALFTONE_CELL
+}
+
+pub(crate) fn is_default_halftone_cell(v: &u8) -> bool {
+    *v == DEFAULT_HALFTONE_CELL
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Persistent per-image binarization / shading settings stored on `ObjectContent::Image`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageToneOptions {
+    #[serde(default, skip_serializing_if = "BinarizeMode::is_default")]
+    pub binarize: BinarizeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<u8>,
+    #[serde(
+        default = "default_halftone_cell",
+        skip_serializing_if = "is_default_halftone_cell"
+    )]
+    pub halftone_cell: u8,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert: bool,
+}
+
+impl Default for ImageToneOptions {
+    fn default() -> Self {
+        Self {
+            binarize: BinarizeMode::Auto,
+            threshold: None,
+            halftone_cell: DEFAULT_HALFTONE_CELL,
+            invert: false,
+        }
+    }
+}
+
+impl ImageToneOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn to_load_options(self, target_height: Option<u32>) -> ImageLoadOptions {
+        ImageLoadOptions {
+            binarize: self.binarize,
+            threshold: self.threshold,
+            halftone_cell: self.halftone_cell,
+            invert: self.invert,
+            target_height,
+            auto_invert: self.is_default(),
+        }
+    }
 }
 
 /// Options controlling how an image is loaded and converted to bitmap.
 #[derive(Debug, Clone)]
 pub struct ImageLoadOptions {
-    /// Binarization algorithm to use.
+    /// Binarization / shading algorithm to use.
     pub binarize: BinarizeMode,
+    /// Optional explicit blackpoint / clip threshold (`0..=255`).
+    /// In `Threshold` mode this directly sets the cutoff (overriding Otsu).
+    /// In dither / halftone modes this shifts tonal exposure (higher = darker ink,
+    /// lower = lighter ink; `128` = neutral).
+    pub threshold: Option<u8>,
+    /// Dot cell size in pixels (`3..=10`) when `binarize == BinarizeMode::Halftone`.
+    pub halftone_cell: u8,
+    /// Explicit black/white inversion toggle.
+    pub invert: bool,
     /// If set, scale the image so its height matches this value (maintaining
     /// aspect ratio). Scaling is done in grayscale before binarization.
     pub target_height: Option<u32>,
     /// Auto-invert images with dark backgrounds so the minority colour
-    /// becomes the foreground. Defaults to true.
+    /// becomes the foreground. Defaults to true when using pure `Auto` with no
+    /// manual threshold/invert override.
     pub auto_invert: bool,
 }
 
@@ -51,6 +154,9 @@ impl Default for ImageLoadOptions {
     fn default() -> Self {
         Self {
             binarize: BinarizeMode::default(),
+            threshold: None,
+            halftone_cell: DEFAULT_HALFTONE_CELL,
+            invert: false,
             target_height: None,
             auto_invert: true,
         }
@@ -356,10 +462,7 @@ fn convert_to_layer(
         BinarizeMode::Auto => detect_binarize_mode(&gray),
         other => other,
     };
-    let mut ink = match mode {
-        BinarizeMode::Dither | BinarizeMode::Auto => floyd_steinberg_dither(&gray, false),
-        BinarizeMode::Threshold => threshold_binarize(&gray, otsu_threshold(&gray), false),
-    };
+    let mut ink = binarize_gray(&gray, mode, options.threshold, options.halftone_cell, options.invert);
     for y in 0..height {
         for x in 0..width {
             if !coverage.get_pixel(x, y) {
@@ -395,7 +498,13 @@ fn convert_to_bitmap(img: DynamicImage, options: &ImageLoadOptions) -> LabelBitm
     }
 
     // Determine if the image should be inverted (dark background).
-    let inverted = if options.auto_invert {
+    // When the user explicitly sets a manual mode, threshold, or invert toggle,
+    // respect `options.invert` directly instead of surprise auto-inversion.
+    let manual_override =
+        options.binarize != BinarizeMode::Auto || options.threshold.is_some() || options.invert;
+    let inverted = if manual_override {
+        options.invert
+    } else if options.auto_invert {
         let total: u64 = gray.pixels().map(|p| p.0[0] as u64).sum();
         let count = (gray.width() as u64) * (gray.height() as u64);
         let mean = (total / count) as u8;
@@ -410,12 +519,29 @@ fn convert_to_bitmap(img: DynamicImage, options: &ImageLoadOptions) -> LabelBitm
         other => other,
     };
 
+    binarize_gray(&gray, mode, options.threshold, options.halftone_cell, inverted)
+}
+
+fn binarize_gray(
+    gray: &GrayImage,
+    mode: BinarizeMode,
+    threshold: Option<u8>,
+    halftone_cell: u8,
+    inverted: bool,
+) -> LabelBitmap {
     match mode {
-        BinarizeMode::Dither | BinarizeMode::Auto => floyd_steinberg_dither(&gray, inverted),
         BinarizeMode::Threshold => {
-            let thresh = otsu_threshold(&gray);
-            threshold_binarize(&gray, thresh, inverted)
+            let thresh = threshold.unwrap_or_else(|| otsu_threshold(gray));
+            threshold_binarize(gray, thresh, inverted)
         }
+        BinarizeMode::Dither | BinarizeMode::Auto => {
+            floyd_steinberg_dither(gray, threshold.unwrap_or(128), inverted)
+        }
+        BinarizeMode::Atkinson => atkinson_dither(gray, threshold.unwrap_or(128), inverted),
+        BinarizeMode::Halftone => {
+            halftone_screen(gray, threshold.unwrap_or(128), halftone_cell, inverted)
+        }
+        BinarizeMode::Bayer => bayer_dither(gray, threshold.unwrap_or(128), inverted),
     }
 }
 
@@ -497,15 +623,19 @@ fn threshold_binarize(gray: &GrayImage, thresh: u8, inverted: bool) -> LabelBitm
 
 /// Floyd-Steinberg error-diffusion dithering.
 ///
-/// Produces a bitmap where local dot density approximates the original
-/// grayscale intensity -- ideal for photos and smooth gradients.
-fn floyd_steinberg_dither(gray: &GrayImage, inverted: bool) -> LabelBitmap {
+/// `threshold` shifts tonal bias (`128` = neutral; higher values darken shadows,
+/// lower values lighten highlights).
+fn floyd_steinberg_dither(gray: &GrayImage, threshold: u8, inverted: bool) -> LabelBitmap {
     let (w, h) = gray.dimensions();
     let w = w as usize;
     let h = h as usize;
+    let bias = 128.0 - f32::from(threshold);
 
     // Work buffer in f32 to accumulate fractional errors.
-    let mut buf: Vec<f32> = gray.pixels().map(|p| p.0[0] as f32).collect();
+    let mut buf: Vec<f32> = gray
+        .pixels()
+        .map(|p| (f32::from(p.0[0]) + bias).clamp(0.0, 255.0))
+        .collect();
 
     let mut bmp = LabelBitmap::new(w as u32, h as u32);
 
@@ -516,14 +646,11 @@ fn floyd_steinberg_dither(gray: &GrayImage, inverted: bool) -> LabelBitmap {
             let new = if old < 128.0 { 0.0 } else { 255.0 };
             let err = old - new;
 
-            // Pixel is foreground if it quantized to black (0) for normal,
-            // or to white (255) for inverted images.
             let is_fg = if inverted { new == 255.0 } else { new == 0.0 };
             if is_fg {
                 bmp.set_pixel(x as u32, y as u32, true);
             }
 
-            // Distribute error to neighbors.
             if x + 1 < w {
                 buf[idx + 1] += err * (7.0 / 16.0);
             }
@@ -535,6 +662,115 @@ fn floyd_steinberg_dither(gray: &GrayImage, inverted: bool) -> LabelBitmap {
                 if x + 1 < w {
                     buf[(y + 1) * w + (x + 1)] += err * (1.0 / 16.0);
                 }
+            }
+        }
+    }
+
+    bmp
+}
+
+/// Bill Atkinson error-diffusion dithering (diffuses 6/8 of quantization error
+/// across 6 neighbors — crisp highlights and deep blacks on thermal printers).
+fn atkinson_dither(gray: &GrayImage, threshold: u8, inverted: bool) -> LabelBitmap {
+    let (w, h) = gray.dimensions();
+    let w = w as usize;
+    let h = h as usize;
+    let bias = 128.0 - f32::from(threshold);
+
+    let mut buf: Vec<f32> = gray
+        .pixels()
+        .map(|p| (f32::from(p.0[0]) + bias).clamp(0.0, 255.0))
+        .collect();
+    let mut bmp = LabelBitmap::new(w as u32, h as u32);
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let old = buf[idx].clamp(0.0, 255.0);
+            let new = if old < 128.0 { 0.0 } else { 255.0 };
+            let share = (old - new) / 8.0;
+
+            let is_fg = if inverted { new == 255.0 } else { new == 0.0 };
+            if is_fg {
+                bmp.set_pixel(x as u32, y as u32, true);
+            }
+
+            for (dx, dy) in [(1isize, 0isize), (2, 0), (-1, 1), (0, 1), (1, 1), (0, 2)] {
+                let nx = x as isize + dx;
+                let ny = y as isize + dy;
+                if nx >= 0 && (nx as usize) < w && ny >= 0 && (ny as usize) < h {
+                    buf[(ny as usize) * w + (nx as usize)] += share;
+                }
+            }
+        }
+    }
+
+    bmp
+}
+
+/// 45° clustered-dot halftone screen shading.
+///
+/// Darker pixels grow smooth circular dots centered inside rotated `cell_size`
+/// cells; lighter regions shrink to crisp pinpoint dots.
+fn halftone_screen(
+    gray: &GrayImage,
+    threshold: u8,
+    cell_size: u8,
+    inverted: bool,
+) -> LabelBitmap {
+    let (w, h) = gray.dimensions();
+    let mut bmp = LabelBitmap::new(w, h);
+    let cell = f32::from(cell_size.clamp(3, 12));
+    let bias = (128.0 - f32::from(threshold)) / 255.0;
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+
+    for y in 0..h {
+        for x in 0..w {
+            let mut luma = (f32::from(gray.get_pixel(x, y).0[0]) / 255.0 + bias).clamp(0.0, 1.0);
+            if inverted {
+                luma = 1.0 - luma;
+            }
+            // Rotate coordinates by 45 degrees into screen cell space.
+            let fx = x as f32;
+            let fy = y as f32;
+            let u = ((fx + fy) * inv_sqrt2 / cell).rem_euclid(1.0) * 2.0 - 1.0;
+            let v = ((fy - fx) * inv_sqrt2 / cell).rem_euclid(1.0) * 2.0 - 1.0;
+            // Classic PostScript Euclidean halftone spot function:
+            // circular black dots in highlights, exact 50% checkerboard at midtones,
+            // circular white holes in shadows.
+            let spot = 0.5
+                - 0.25
+                    * ((u * std::f32::consts::PI).cos() + (v * std::f32::consts::PI).cos());
+            let darkness = 1.0 - luma;
+            if darkness > spot && darkness > 0.02 {
+                bmp.set_pixel(x, y, true);
+            }
+        }
+    }
+
+    bmp
+}
+
+/// 4×4 Bayer ordered threshold matrix dithering.
+fn bayer_dither(gray: &GrayImage, threshold: u8, inverted: bool) -> LabelBitmap {
+    const BAYER4: [[u8; 4]; 4] = [
+        [0, 8, 2, 10],
+        [12, 4, 14, 6],
+        [3, 11, 1, 9],
+        [15, 7, 13, 5],
+    ];
+    let (w, h) = gray.dimensions();
+    let mut bmp = LabelBitmap::new(w, h);
+    let bias = 128.0 - f32::from(threshold);
+
+    for y in 0..h {
+        for x in 0..w {
+            let luma = (f32::from(gray.get_pixel(x, y).0[0]) + bias).clamp(0.0, 255.0);
+            let mat = (f32::from(BAYER4[(y & 3) as usize][(x & 3) as usize]) + 0.5) * (255.0 / 16.0);
+            let is_black = luma < mat;
+            let is_fg = if inverted { !is_black } else { is_black };
+            if is_fg {
+                bmp.set_pixel(x, y, true);
             }
         }
     }
@@ -1063,7 +1299,7 @@ mod tests {
     fn test_dither_density() {
         // Uniform gray(128) should produce roughly 50% black pixels.
         let img = GrayImage::from_pixel(100, 100, Luma([128u8]));
-        let bmp = floyd_steinberg_dither(&img, false);
+        let bmp = floyd_steinberg_dither(&img, 128, false);
         let total = (bmp.width() * bmp.height()) as usize;
         let black: usize = (0..bmp.height())
             .flat_map(|y| (0..bmp.width()).map(move |x| (x, y)))
@@ -1080,7 +1316,7 @@ mod tests {
     #[test]
     fn test_dither_black() {
         let img = GrayImage::from_pixel(20, 20, Luma([0u8]));
-        let bmp = floyd_steinberg_dither(&img, false);
+        let bmp = floyd_steinberg_dither(&img, 128, false);
         for y in 0..20 {
             for x in 0..20 {
                 assert!(bmp.get_pixel(x, y), "Pixel ({},{}) should be black", x, y);
@@ -1091,12 +1327,36 @@ mod tests {
     #[test]
     fn test_dither_white() {
         let img = GrayImage::from_pixel(20, 20, Luma([255u8]));
-        let bmp = floyd_steinberg_dither(&img, false);
+        let bmp = floyd_steinberg_dither(&img, 128, false);
         for y in 0..20 {
             for x in 0..20 {
                 assert!(!bmp.get_pixel(x, y), "Pixel ({},{}) should be white", x, y);
             }
         }
+    }
+
+    #[test]
+    fn test_atkinson_halftone_bayer_and_blackpoint_threshold() {
+        let mid = GrayImage::from_pixel(64, 64, Luma([128u8]));
+        let density = |bmp: &LabelBitmap| -> f64 {
+            let black = (0..bmp.height())
+                .flat_map(|y| (0..bmp.width()).map(move |x| (x, y)))
+                .filter(|&(x, y)| bmp.get_pixel(x, y))
+                .count();
+            black as f64 / (bmp.width() * bmp.height()) as f64
+        };
+        // All three shading modes produce balanced midtone ink on 50% gray.
+        for d in [
+            density(&atkinson_dither(&mid, 128, false)),
+            density(&halftone_screen(&mid, 128, 4, false)),
+            density(&bayer_dither(&mid, 128, false)),
+        ] {
+            assert!((0.30..=0.70).contains(&d), "unexpected midtone density {d}");
+        }
+        // Raising blackpoint threshold increases black ink density.
+        let low = density(&halftone_screen(&mid, 64, 4, false));
+        let high = density(&halftone_screen(&mid, 200, 4, false));
+        assert!(high > low + 0.3, "expected higher threshold to darken: {low} vs {high}");
     }
 
     #[test]

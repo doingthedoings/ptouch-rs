@@ -12,7 +12,7 @@ use crate::bitmap::LabelBitmap;
 use crate::document::{
     DOCUMENT_VERSION, LabelDocument, LabelElement, LabelObject, ObjectContent, render_elements,
 };
-use crate::image_loader::{self, ImageLoadOptions};
+use crate::image_loader;
 use crate::surface::RasterLayer;
 use crate::text::{TextAlign, TextRenderer};
 use crate::{RenderError, Result};
@@ -791,6 +791,7 @@ pub fn convert_to_objects(
                         bitmap: bitmap.clone(),
                         preserve_alpha: false,
                         coverage: None,
+                        tone: Default::default(),
                     },
                 }
             }
@@ -1081,6 +1082,7 @@ fn render_object_content(
             bitmap,
             coverage,
             preserve_alpha: true,
+            tone,
             ..
         } => {
             let decoded = if bitmap.is_some() && coverage.is_some() {
@@ -1088,7 +1090,7 @@ fn render_object_content(
             } else {
                 Some(image_loader::load_layer_from_reader(
                     Cursor::new(image_data),
-                    &ImageLoadOptions::default(),
+                    &tone.to_load_options(None),
                 )?)
             };
             let ink = decoded
@@ -1112,13 +1114,16 @@ fn render_object_content(
             Ok((layer, false, geometry))
         }
         ObjectContent::Image {
-            image_data, bitmap, ..
+            image_data,
+            bitmap,
+            tone,
+            ..
         } => {
             let source = match bitmap {
                 Some(bitmap) => Cow::Borrowed(bitmap),
                 None if !image_data.is_empty() => Cow::Owned(image_loader::load_image_from_reader(
                     Cursor::new(image_data),
-                    &ImageLoadOptions::default(),
+                    &tone.to_load_options(None),
                 )?),
                 None => return Err(RenderError::Layout("image object has no image data".into())),
             };
@@ -2041,6 +2046,7 @@ mod tests {
             bitmap: Some(bitmap),
             preserve_alpha: false,
             coverage: None,
+            tone: Default::default(),
         }
     }
 

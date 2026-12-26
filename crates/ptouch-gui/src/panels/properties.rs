@@ -1773,8 +1773,9 @@ fn show_object_properties(
             bitmap,
             preserve_alpha,
             coverage,
+            tone,
         } => {
-            ui.label("Image");
+            ui.label(egui::RichText::new("Image").strong());
             let filename = path.as_ref().and_then(|path| path.file_name()).map_or_else(
                 || "embedded".to_string(),
                 |name| name.to_string_lossy().into_owned(),
@@ -1787,41 +1788,131 @@ fn show_object_properties(
                     bitmap.height()
                 ));
             }
-            ui.small(
-                "The image keeps its aspect ratio inside the object box, then rotates with it.",
-            );
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Shading & Binarization").strong());
+            let before_tone = *tone;
+            ui.horizontal(|ui| {
+                ui.label("Mode:");
+                egui::ComboBox::from_id_salt("image_binarize_mode")
+                    .selected_text(tone.binarize.label())
+                    .width((ui.available_width() - 8.0).max(110.0))
+                    .show_ui(ui, |ui| {
+                        for &mode in ptouch_render::image_loader::BinarizeMode::ALL {
+                            let tip = match mode {
+                                ptouch_render::image_loader::BinarizeMode::Auto => {
+                                    "Automatically pick Otsu threshold or Floyd-Steinberg dither"
+                                }
+                                ptouch_render::image_loader::BinarizeMode::Threshold => {
+                                    "Crisp black/white cutoff — best for line art, logos, and silhouettes"
+                                }
+                                ptouch_render::image_loader::BinarizeMode::Dither => {
+                                    "Floyd-Steinberg error diffusion — smooth grayscale photo gradients"
+                                }
+                                ptouch_render::image_loader::BinarizeMode::Atkinson => {
+                                    "Atkinson dithering — higher contrast & cleaner highlights on thermal tape"
+                                }
+                                ptouch_render::image_loader::BinarizeMode::Halftone => {
+                                    "45° clustered-dot halftone screen — classic printed dot shading"
+                                }
+                                ptouch_render::image_loader::BinarizeMode::Bayer => {
+                                    "4×4 Bayer ordered dither — crisp geometric crosshatch shading"
+                                }
+                            };
+                            ui.selectable_value(&mut tone.binarize, mode, mode.label())
+                                .on_hover_text(tip);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Choose how grayscale/color pixels convert into 1-bit thermal ink");
+            });
+
+            // Adjustable Blackpoint / Clip Threshold slider (0..=255)
+            ui.horizontal(|ui| {
+                let mut thresh_val = tone.threshold.unwrap_or(128);
+                let label = if tone.binarize == ptouch_render::image_loader::BinarizeMode::Threshold
+                {
+                    "Blackpoint:"
+                } else {
+                    "Exposure:"
+                };
+                ui.label(label);
+                let slider_resp = ui
+                    .add(
+                        egui::Slider::new(&mut thresh_val, 0..=255)
+                            .show_value(true)
+                            .clamping(egui::SliderClamping::Always),
+                    )
+                    .on_hover_text(
+                        "Adjust blackpoint / clip threshold (higher = darker ink, lower = lighter ink)",
+                    );
+                if slider_resp.changed() {
+                    tone.threshold = Some(thresh_val);
+                    if tone.binarize == ptouch_render::image_loader::BinarizeMode::Auto {
+                        tone.binarize = ptouch_render::image_loader::BinarizeMode::Threshold;
+                    }
+                }
+                if tone.threshold.is_some()
+                    && ui
+                        .small_button("Auto")
+                        .on_hover_text("Reset blackpoint back to automatic default")
+                        .clicked()
+                {
+                    tone.threshold = None;
+                }
+            });
+
+            if tone.binarize == ptouch_render::image_loader::BinarizeMode::Halftone {
+                ui.horizontal(|ui| {
+                    ui.label("Dot size:");
+                    ui.add(
+                        egui::Slider::new(&mut tone.halftone_cell, 3..=10)
+                            .suffix(" px")
+                            .clamping(egui::SliderClamping::Always),
+                    )
+                    .on_hover_text("Halftone dot cell pitch in pixels (smaller = finer dots, larger = bolder comic dots)");
+                });
+            }
+
+            ui.checkbox(&mut tone.invert, "Invert black / white")
+                .on_hover_text("Swap printed ink and white tape background for this image");
+
+            if *tone != before_tone {
+                *bitmap = None;
+                *coverage = None;
+                changed = true;
+            }
+
+            ui.add_space(4.0);
             if ui.add_enabled(state.is_free_layout(), egui::Checkbox::new(preserve_alpha, "Use image transparency"))
                 .on_hover_text("Transparent pixels pass through; opaque white covers lower layers. Partial alpha becomes monochrome coverage.")
                 .changed() {
                 *bitmap = None; *coverage = None; changed = true;
             }
-            if let Some(path) = path.clone()
-                && ui.button("Reload").clicked()
-            {
-                if load_image_into(&path, image_data, bitmap) {
-                    *coverage = None;
-                    if *preserve_alpha {
+            ui.horizontal(|ui| {
+                if let Some(path) = path.clone()
+                    && ui.button("Reload").on_hover_text("Reload image bytes from disk").clicked()
+                {
+                    if load_image_into(&path, image_data, bitmap) {
+                        *coverage = None;
                         *bitmap = None;
+                        changed = true;
+                    } else {
+                        state.status_message = format!("Image load error: {}", path.display());
                     }
-                    changed = true;
-                } else {
-                    state.status_message = format!("Image load error: {}", path.display());
                 }
-            }
-            if ui.button("Change File...").clicked()
-                && let Some(new_path) = crate::widgets::image_file_dialog().pick_file()
-            {
-                if load_image_into(&new_path, image_data, bitmap) {
-                    *path = Some(new_path);
-                    *coverage = None;
-                    if *preserve_alpha {
+                if ui.button("Change File...").on_hover_text("Replace this image with another file").clicked()
+                    && let Some(new_path) = crate::widgets::image_file_dialog().pick_file()
+                {
+                    if load_image_into(&new_path, image_data, bitmap) {
+                        *path = Some(new_path);
+                        *coverage = None;
                         *bitmap = None;
+                        changed = true;
+                    } else {
+                        state.status_message = format!("Image load error: {}", new_path.display());
                     }
-                    changed = true;
-                } else {
-                    state.status_message = format!("Image load error: {}", new_path.display());
                 }
-            }
+            });
         }
         ObjectContent::Line { pattern } => {
             ui.label("Printed line");

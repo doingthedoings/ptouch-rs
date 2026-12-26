@@ -635,6 +635,54 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                             .on_hover_text(
                                 "Trailing blank margin between the end of ink and the cut line.",
                             );
+
+                        if state.printer_quality_modes {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new("Resolution:")
+                                    .small()
+                                    .color(crate::theme::TEXT_SECONDARY),
+                            );
+                            let is_180 = state.target_dpi() == 180;
+                            let q_label = |q: ptouch_core::protocol::PrintQuality| match (is_180, q)
+                            {
+                                (true, ptouch_core::protocol::PrintQuality::HighRes) => {
+                                    "180×360 High-Res"
+                                }
+                                (true, _) => "180×180 Standard",
+                                (false, ptouch_core::protocol::PrintQuality::HighRes) => {
+                                    "High resolution"
+                                }
+                                (false, ptouch_core::protocol::PrintQuality::Draft) => "Draft",
+                                (false, ptouch_core::protocol::PrintQuality::Standard) => {
+                                    "Standard"
+                                }
+                            };
+                            let choices: &[ptouch_core::protocol::PrintQuality] = if is_180 {
+                                &[
+                                    ptouch_core::protocol::PrintQuality::Standard,
+                                    ptouch_core::protocol::PrintQuality::HighRes,
+                                ]
+                            } else {
+                                &[
+                                    ptouch_core::protocol::PrintQuality::Standard,
+                                    ptouch_core::protocol::PrintQuality::HighRes,
+                                    ptouch_core::protocol::PrintQuality::Draft,
+                                ]
+                            };
+                            egui::ComboBox::from_id_salt("print_preview_quality")
+                                .selected_text(q_label(state.print_quality))
+                                .width(148.0)
+                                .show_ui(ui, |ui| {
+                                    for &q in choices {
+                                        ui.selectable_value(&mut state.print_quality, q, q_label(q));
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "180×360 High-Res doubles horizontal dot density along the tape length (vertical head is fixed at 180 dpi / 128 dots).",
+                                );
+                        }
                     });
                     ui.add_space(4.0);
                     ui.label(
