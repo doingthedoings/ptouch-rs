@@ -68,6 +68,39 @@ fn connection(info: PrinterInfo) -> Result<PrinterResponse, String> {
     })
 }
 
+/// When a print preflight detects a swapped tape cartridge, reuse the fresh
+/// status already fetched on this RFCOMM session so the GUI refreshes
+/// immediately without needing a second BlueZ reconnect.
+fn refreshed_tape_response(printer: &BluetoothDevice) -> Option<PrinterResponse> {
+    let status = printer.status()?.clone();
+    if status.status_type == 4
+        || status.has_error()
+        || status.status_type == 2
+        || status.phase_type != 0
+        || status.phase_number() != 0
+        || status.media_width == 0
+        || matches!(status.media_type, 0 | 0xff)
+    {
+        return None;
+    }
+    let tape_width_px = printer.tape_width_px()?;
+    Some(PrinterResponse::TapeChanged {
+        model_name: printer.model_name().into(),
+        media_width: status.media_width,
+        media_type: status.media_type_name().into(),
+        max_px: printer.raster_width_px(),
+        dpi: printer.dpi(),
+        quality_modes: printer
+            .flags()
+            .contains(ptouch_core::DeviceFlags::HOST_CUT_MODE)
+            || printer
+                .flags()
+                .contains(ptouch_core::DeviceFlags::LEGACY_HIRES),
+        tape_width_px,
+        preview_status: Some(status),
+    })
+}
+
 pub(super) fn print(
     address: &str,
     lines: &[Vec<u8>],
@@ -87,9 +120,21 @@ pub(super) fn print(
     let result = match printer.print_raster_job(lines, Some(expected), job_opts) {
         Ok(()) => Ok(PrintOutcome::Completed),
         Err(PtouchError::CompletionUnknown) => Ok(PrintOutcome::SubmittedUnconfirmed),
+        Err(PtouchError::StatusError(msg)) if msg.contains("Printer or tape changed") => {
+            if let Some(refreshed) = refreshed_tape_response(&printer) {
+                Err(PrintFailure::tape_changed(msg, refreshed))
+            } else {
+                Err(PrintFailure {
+                    message: msg,
+                    needs_check: !printer.is_initialized(),
+                    tape_changed: None,
+                })
+            }
+        }
         Err(error) => Err(PrintFailure {
             message: error.to_string(),
             needs_check: !printer.is_initialized(),
+            tape_changed: None,
         }),
     };
     let _ = printer.close();
@@ -128,9 +173,21 @@ pub(super) fn print_batch(
     let outcome = match result {
         Ok(()) => Ok(PrintOutcome::Completed),
         Err(PtouchError::CompletionUnknown) => Ok(PrintOutcome::SubmittedUnconfirmed),
+        Err(PtouchError::StatusError(msg)) if msg.contains("Printer or tape changed") => {
+            if let Some(refreshed) = refreshed_tape_response(&printer) {
+                Err(PrintFailure::tape_changed(msg, refreshed))
+            } else {
+                Err(PrintFailure {
+                    message: msg,
+                    needs_check: !printer.is_initialized(),
+                    tape_changed: None,
+                })
+            }
+        }
         Err(error) => Err(PrintFailure {
             message: error.to_string(),
             needs_check: !printer.is_initialized(),
+            tape_changed: None,
         }),
     };
     let _ = printer.close();

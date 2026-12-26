@@ -196,6 +196,10 @@ pub(super) struct NativeTransport {
 
 impl Drop for NativeTransport {
     fn drop(&mut self) {
+        // Close the RFCOMM channel before shutting down the profile bus so
+        // BlueZ tears down the SPP link immediately instead of leaving the
+        // channel busy for the next Refresh/Print.
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
         if let Some(bus) = self.profile_bus.take() {
             // RequestDisconnection wakes the socket reader. Let BlueZ receive
             // the reply before the CLI exits and drops the profile registration.

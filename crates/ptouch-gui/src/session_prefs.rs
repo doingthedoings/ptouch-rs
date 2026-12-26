@@ -439,4 +439,46 @@ mod tests {
         assert!(state.zoom_fit);
         assert!((state.zoom - 3.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn tape_height_change_rescales_objects_and_manual_width_proportionally() {
+        let mut state = AppState {
+            tape_width_mm: 24,
+            tape_width_px: 128,
+            printer_dpi: 180,
+            preview_uses_printer: true,
+            manual_width_mm: Some(40.0),
+            ..Default::default()
+        };
+        state.add_text();
+        if let Some(ptouch_render::document::LabelElement::Object(obj)) = state.elements.get_mut(0)
+        {
+            obj.frame.x_mm = 4.0;
+            obj.frame.y_mm = 2.0;
+            obj.frame.width_mm = 20.0;
+            obj.frame.height_mm = 12.0;
+            if let ptouch_render::document::ObjectContent::Text { font_size, .. } = &mut obj.content
+            {
+                *font_size = Some(24.0);
+            }
+        }
+        let old_h = state.printable_height_mm();
+        state.tape_width_mm = 12;
+        state.tape_width_px = 64;
+        let new_h = state.printable_height_mm();
+        state.rescale_all_tracks_for_tape_height(old_h, new_h);
+
+        assert!((state.manual_width_mm.unwrap() - 20.0).abs() < 1e-6);
+        let obj = state.elements[0].as_object().unwrap();
+        assert!((obj.frame.x_mm - 2.0).abs() < 1e-6);
+        assert!((obj.frame.y_mm - 1.0).abs() < 1e-6);
+        assert!((obj.frame.width_mm - 10.0).abs() < 1e-6);
+        assert!((obj.frame.height_mm - 6.0).abs() < 1e-6);
+        if let ptouch_render::document::ObjectContent::Text { font_size, .. } = &obj.content {
+            assert!((font_size.unwrap() - 12.0).abs() < 1e-4);
+        } else {
+            panic!("expected text object");
+        }
+        assert!(state.zoom_fit);
+    }
 }

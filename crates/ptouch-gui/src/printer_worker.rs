@@ -316,6 +316,7 @@ fn parse_bluetooth_status(output: &str) -> Result<PrinterResponse, String> {
 struct PrintFailure {
     message: String,
     needs_check: bool,
+    tape_changed: Option<Box<PrinterResponse>>,
 }
 
 impl PrintFailure {
@@ -323,6 +324,16 @@ impl PrintFailure {
         Self {
             message: message.to_string(),
             needs_check: false,
+            tape_changed: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tape_changed(message: impl ToString, refreshed: PrinterResponse) -> Self {
+        Self {
+            message: message.to_string(),
+            needs_check: false,
+            tape_changed: Some(Box::new(refreshed)),
         }
     }
 }
@@ -345,12 +356,18 @@ fn job_response(
             (PrinterResponse::SubmissionUnconfirmed, false, true)
         }
         Err(PrintFailure {
+            tape_changed: Some(refreshed),
+            ..
+        }) => (*refreshed, true, false),
+        Err(PrintFailure {
             message,
             needs_check: true,
+            ..
         }) => (PrinterResponse::PrintNeedsCheck(message), false, true),
         Err(PrintFailure {
             message,
             needs_check: false,
+            ..
         }) => (PrinterResponse::Error(message), false, false),
     }
 }
@@ -514,6 +531,7 @@ fn run_usb_job(
     .map_err(|error| PrintFailure {
         message: error.to_string(),
         needs_check: e550w,
+        tape_changed: None,
     });
     let _ = dev.close();
     result
@@ -718,6 +736,7 @@ mod tests {
             Err(PrintFailure {
                 message: "Transfer cancelled".into(),
                 needs_check: true,
+                tape_changed: None,
             }),
             false,
         );

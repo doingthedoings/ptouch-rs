@@ -434,6 +434,35 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
         && !state.overall_flip_h
         && state.pending_file_action.is_none()
         && state.selected_indices().len() <= 1;
+    if let Some(notice) = state.tape_change_notice.clone() {
+        let mut dismiss = false;
+        egui::Frame::NONE
+            .fill(egui::Color32::from_rgba_unmultiplied(245, 158, 11, 28))
+            .stroke(egui::Stroke::new(1.0, crate::theme::WARNING))
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(notice)
+                            .small()
+                            .color(crate::theme::WARNING),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("Dismiss")
+                            .on_hover_text("Dismiss tape change notice")
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        if dismiss {
+            state.tape_change_notice = None;
+        }
+    }
     if let Some(diagnostic) = state.preview_diagnostics.first() {
         let message = if state.preview_diagnostics.len() > 1 {
             format!(

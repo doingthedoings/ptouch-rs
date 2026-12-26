@@ -543,6 +543,36 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                 });
             });
 
+            if let Some(notice) = state.tape_change_notice.clone() {
+                let mut dismiss = false;
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(245, 158, 11, 28))
+                    .stroke(egui::Stroke::new(1.0, crate::theme::WARNING))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(notice)
+                                    .small()
+                                    .color(crate::theme::WARNING),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Dismiss").clicked() {
+                                        dismiss = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                if dismiss {
+                    state.tape_change_notice = None;
+                }
+                ui.add_space(4.0);
+            }
+
             if let Some((name, full)) = &csv_info {
                 ui.add(
                     egui::Label::new(

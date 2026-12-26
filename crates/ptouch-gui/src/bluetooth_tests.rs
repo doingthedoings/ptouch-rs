@@ -199,7 +199,18 @@ fn gui_on_private_bus() {
         match outcome {
             "changed tape" => {
                 assert!(!editor.state.printer_needs_check);
-                assert!(editor.state.status_message.contains("Refresh"));
+                assert!(editor.state.printer_ready_for_output());
+                assert_eq!(editor.state.tape_width_mm, 24);
+                assert!(editor.state.tape_change_notice.is_some());
+                assert!(editor.state.status_message.contains("Tape changed"));
+                // Re-query the simulated 12 mm cartridge so the remaining
+                // pre-rendered 12 mm test outcomes match the expected wire bytes.
+                editor.state.request_printer_status();
+                wait_for_worker(&mut editor);
+                assert_eq!(editor.state.tape_width_mm, 12);
+                apply_layout(&mut editor.state, text_label()).unwrap();
+                editor.update_preview(&ctx);
+                continue;
             }
             "completed" => {
                 assert_eq!(editor.state.status_message, "Print complete");

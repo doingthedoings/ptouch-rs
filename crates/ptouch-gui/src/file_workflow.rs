@@ -214,6 +214,7 @@ pub fn new_document(state: &mut AppState) {
         track.margin_right_mm = saved_margins.3;
     }
     state.zoom_fit = true;
+    state.tape_change_notice = None;
     state.file_view_generation = state.file_view_generation.wrapping_add(1);
     state.select_canvas_target(None);
     state.selection.clear();

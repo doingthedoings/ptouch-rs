@@ -172,6 +172,17 @@ pub enum PrinterResponse {
         tape_width_px: u16,
         preview_status: Option<ptouch_core::PrinterStatus>,
     },
+    /// Tape cartridge changed before printing; already refreshed to the new media.
+    TapeChanged {
+        model_name: String,
+        media_width: u8,
+        media_type: String,
+        max_px: u16,
+        dpi: u16,
+        quality_modes: bool,
+        tape_width_px: u16,
+        preview_status: Option<ptouch_core::PrinterStatus>,
+    },
     /// No printer found or previously connected printer lost.
     ConnectionError(String),
     /// Print job completed successfully.
@@ -275,6 +286,8 @@ pub struct AppState {
     pub printer_model: Option<String>,
     /// Status bar message for transient feedback.
     pub status_message: String,
+    /// Dismissible notice shown when the inserted tape cartridge changes.
+    pub tape_change_notice: Option<String>,
     /// Buffer for manual rotation angle input in properties panel.
     pub rotation_input: String,
     /// Buffer for font search/filter in properties panel.
@@ -421,6 +434,7 @@ impl Default for AppState {
             printer_status: None,
             printer_model: None,
             status_message: "Ready".to_string(),
+            tape_change_notice: None,
             rotation_input: String::new(),
             font_search: String::new(),
             selected_table_cell: (0, 0),
@@ -2005,6 +2019,134 @@ impl AppState {
                 .tracks
                 .get(idx - 1)
                 .is_some_and(|prev| prev.joined_with_next)
+    }
+
+    /// Proportionally rescale all objects across all label tracks when the
+    /// inserted tape cartridge height changes (e.g. swapping 24 mm -> 12 mm).
+    pub fn rescale_all_tracks_for_tape_height(
+        &mut self,
+        old_printable_h_mm: f64,
+        new_printable_h_mm: f64,
+    ) {
+        if !old_printable_h_mm.is_finite()
+            || !new_printable_h_mm.is_finite()
+            || old_printable_h_mm <= 0.0
+            || new_printable_h_mm <= 0.0
+        {
+            return;
+        }
+        let scale = new_printable_h_mm / old_printable_h_mm;
+        if !scale.is_finite() || (scale - 1.0).abs() < 1e-4 {
+            return;
+        }
+        self.sync_active_track_out();
+        let track_count = self.tracks.len();
+        for idx in 0..track_count {
+            let max_h = if self.tracks[idx].joined_with_next && idx + 1 < track_count {
+                new_printable_h_mm * 2.0
+            } else {
+                new_printable_h_mm
+            };
+            let track = &mut self.tracks[idx];
+            if let Some(w) = &mut track.manual_width_mm {
+                *w = (*w * scale).clamp(
+                    crate::tracks::MIN_MANUAL_WIDTH_MM,
+                    crate::tracks::MAX_MANUAL_WIDTH_MM,
+                );
+            }
+            for element in &mut track.elements {
+                match element {
+                    LabelElement::Object(obj) => {
+                        obj.frame.x_mm = (obj.frame.x_mm * scale).max(0.0);
+                        obj.frame.y_mm = (obj.frame.y_mm * scale).max(0.0);
+                        obj.frame.width_mm = (obj.frame.width_mm * scale).max(0.5);
+                        obj.frame.height_mm = (obj.frame.height_mm * scale).clamp(0.5, max_h);
+                        if obj.frame.y_mm + obj.frame.height_mm > max_h {
+                            obj.frame.y_mm = (max_h - obj.frame.height_mm).max(0.0);
+                        }
+                        if let Some(cbox) = &mut obj.content_box {
+                            cbox.width_mm = (cbox.width_mm * scale).max(0.5);
+                            cbox.height_mm = (cbox.height_mm * scale).clamp(0.5, max_h);
+                            cbox.offset_x_mm *= scale;
+                            cbox.offset_y_mm *= scale;
+                        }
+                        if let Some(border) = &mut obj.border {
+                            border.width_mm = (border.width_mm * scale).clamp(0.15, 5.0);
+                            border.padding_mm = (border.padding_mm * scale).clamp(0.0, 10.0);
+                        }
+                        match &mut obj.content {
+                            ObjectContent::Text {
+                                font_size, styles, ..
+                            } => {
+                                if let Some(sz) = font_size {
+                                    *sz = (*sz * scale as f32).clamp(3.0, 200.0);
+                                }
+                                for span in styles {
+                                    if let Some(sz) = &mut span.style.font_size {
+                                        *sz = (*sz * scale as f32).clamp(3.0, 200.0);
+                                    }
+                                }
+                            }
+                            ObjectContent::Shape { style } => {
+                                if style.stroke_width_mm > 0.0 {
+                                    style.stroke_width_mm =
+                                        (style.stroke_width_mm * scale).clamp(0.15, 10.0);
+                                }
+                            }
+                            ObjectContent::Frame { style } => {
+                                style.stroke_width_mm =
+                                    (style.stroke_width_mm * scale).clamp(0.15, 10.0);
+                                style.corner_size_mm =
+                                    (style.corner_size_mm * scale).clamp(0.0, 20.0);
+                            }
+                            ObjectContent::Table { table } => {
+                                for col in &mut table.columns_mm {
+                                    *col = (*col * scale).max(1.0);
+                                }
+                                for row in &mut table.rows_mm {
+                                    *row = (*row * scale).max(1.0);
+                                }
+                                if table.outer_border_mm > 0.0 {
+                                    table.outer_border_mm =
+                                        (table.outer_border_mm * scale).clamp(0.15, 5.0);
+                                }
+                                if table.inner_grid_mm > 0.0 {
+                                    table.inner_grid_mm =
+                                        (table.inner_grid_mm * scale).clamp(0.15, 5.0);
+                                }
+                                table.cell_padding_mm =
+                                    (table.cell_padding_mm * scale).clamp(0.0, 10.0);
+                                for cell in &mut table.cells {
+                                    if let Some(sz) = &mut cell.font_size {
+                                        *sz = (*sz * scale as f32).clamp(3.0, 200.0);
+                                    }
+                                }
+                            }
+                            ObjectContent::Image { .. }
+                            | ObjectContent::Line { .. }
+                            | ObjectContent::Barcode { .. }
+                            | ObjectContent::CutMark
+                            | ObjectContent::Padding => {}
+                        }
+                    }
+                    LabelElement::Text { font_size, .. } => {
+                        if let Some(sz) = font_size {
+                            *sz = (*sz * scale as f32).clamp(3.0, 200.0);
+                        }
+                    }
+                    LabelElement::Padding { pixels } => {
+                        *pixels = ((*pixels as f64 * scale).round() as u32).max(1);
+                    }
+                    LabelElement::Image { .. } | LabelElement::CutMark => {}
+                }
+            }
+            track.needs_rerender = true;
+        }
+        self.sync_active_track_in();
+        self.zoom_fit = true;
+        self.mark_dirty();
+        self.mark_all_tracks_dirty();
+        self.print_preview.needs_refresh = true;
     }
 
     /// Mark every track dirty (e.g. after tape width, DPI, or font change).

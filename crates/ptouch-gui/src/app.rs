@@ -394,65 +394,39 @@ impl PtouchApp {
                     tape_width_px,
                     preview_status,
                 } => {
-                    let initial_blank = self.state.elements.is_empty()
-                        && self.state.document_session.current_path().is_none()
-                        && !self
-                            .state
-                            .document_session
-                            .is_modified(&self.state.document());
-                    let old_dpi = self.state.target_dpi();
-                    let old_preview_dpi = self.state.preview_render_dpi();
-                    let old_width_mm = self.state.tape_width_mm;
-                    self.state.printer_connected = true;
-                    if !self.state.printer_target.is_network() || self.state.saved_ip.is_some() {
-                        self.state.last_connected_target = Some(self.state.printer_target.clone());
-                    }
-                    self.state.preview_status = preview_status;
-                    self.state.printer_device = None;
-                    self.state.printer_manual_tape = false;
-                    self.state.printer_media_error = None;
-                    self.state.preview_uses_printer = true;
-                    self.state.connecting = false;
-                    self.state.printer_max_px = max_px;
-                    self.state.printer_dpi = dpi;
-                    self.state.printer_quality_modes = quality_modes;
-                    // A stale non-standard quality from a previous printer
-                    // would make every print fail with the selector hidden.
-                    if !quality_modes {
-                        self.state.print_quality = ptouch_core::protocol::PrintQuality::Standard;
-                    }
-                    let width = if media_width == 4 {
-                        "3.5".into()
-                    } else {
-                        media_width.to_string()
-                    };
-                    self.state.printer_model =
-                        Some(format!("{model_name}: {width} mm {media_type}"));
-                    self.state.printer_status = Some(if self.state.printer_target.is_network() {
-                        format!("{model_name} ready · {width} mm {media_type}")
-                    } else {
-                        "Connected".to_string()
-                    });
-                    if media_width > 0 {
-                        self.state.tape_width_mm = media_width;
-                    }
-                    // Narrow tape can use only part of a full raster line.
-                    let old_px = self.state.tape_width_px;
-                    self.state.tape_width_px = u32::from(tape_width_px);
-                    let new_preview_dpi = self.state.preview_render_dpi();
-                    self.state
-                        .rescale_zoom_for_dpi(old_preview_dpi, new_preview_dpi);
-                    if self.state.tape_width_px != old_px
-                        || self.state.target_dpi() != old_dpi
-                        || self.state.tape_width_mm != old_width_mm
-                        || new_preview_dpi != old_preview_dpi
-                    {
-                        self.state.mark_all_tracks_dirty();
-                        self.state.print_preview.needs_refresh = true;
-                    }
-                    if initial_blank {
-                        self.state.document_session.reset(&self.state.document());
-                    }
+                    self.apply_connected_printer(
+                        model_name,
+                        media_width,
+                        media_type,
+                        max_px,
+                        dpi,
+                        quality_modes,
+                        tape_width_px,
+                        preview_status,
+                        false,
+                    );
+                }
+                PrinterResponse::TapeChanged {
+                    model_name,
+                    media_width,
+                    media_type,
+                    max_px,
+                    dpi,
+                    quality_modes,
+                    tape_width_px,
+                    preview_status,
+                } => {
+                    self.apply_connected_printer(
+                        model_name,
+                        media_width,
+                        media_type,
+                        max_px,
+                        dpi,
+                        quality_modes,
+                        tape_width_px,
+                        preview_status,
+                        true,
+                    );
                 }
                 PrinterResponse::ConnectionError(message) => {
                     self.state.preview_status = None;
@@ -529,6 +503,114 @@ impl PtouchApp {
                     self.state.status_message = message;
                 }
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_connected_printer(
+        &mut self,
+        model_name: String,
+        media_width: u8,
+        media_type: String,
+        max_px: u16,
+        dpi: u16,
+        quality_modes: bool,
+        tape_width_px: u16,
+        preview_status: Option<ptouch_core::PrinterStatus>,
+        from_tape_swap_during_print: bool,
+    ) {
+        if from_tape_swap_during_print {
+            self.state.operation_in_progress = false;
+            self.state.cancellation = None;
+            self.state.printer_needs_check = false;
+        }
+        let initial_blank = self.state.elements.is_empty()
+            && self.state.document_session.current_path().is_none()
+            && !self
+                .state
+                .document_session
+                .is_modified(&self.state.document());
+        let had_content = self.state.any_printable_track();
+        let old_dpi = self.state.target_dpi();
+        let old_preview_dpi = self.state.preview_render_dpi();
+        let old_width_mm = self.state.tape_width_mm;
+        let old_printable_h_mm = self.state.printable_height_mm();
+        let old_px = self.state.tape_width_px;
+
+        self.state.printer_connected = true;
+        if !self.state.printer_target.is_network() || self.state.saved_ip.is_some() {
+            self.state.last_connected_target = Some(self.state.printer_target.clone());
+        }
+        self.state.preview_status = preview_status;
+        self.state.printer_device = None;
+        self.state.printer_manual_tape = false;
+        self.state.printer_media_error = None;
+        self.state.preview_uses_printer = true;
+        self.state.connecting = false;
+        self.state.printer_max_px = max_px;
+        self.state.printer_dpi = dpi;
+        self.state.printer_quality_modes = quality_modes;
+        // A stale non-standard quality from a previous printer
+        // would make every print fail with the selector hidden.
+        if !quality_modes {
+            self.state.print_quality = ptouch_core::protocol::PrintQuality::Standard;
+        }
+        let fmt_width = |w: u8| {
+            if w == 4 {
+                "3.5".to_string()
+            } else {
+                w.to_string()
+            }
+        };
+        let width = fmt_width(media_width);
+        self.state.printer_model = Some(format!("{model_name}: {width} mm {media_type}"));
+        self.state.printer_status = Some(if self.state.printer_target.is_network() {
+            format!("{model_name} ready · {width} mm {media_type}")
+        } else {
+            "Connected".to_string()
+        });
+        if media_width > 0 {
+            self.state.tape_width_mm = media_width;
+        }
+        // Narrow tape can use only part of a full raster line.
+        self.state.tape_width_px = u32::from(tape_width_px);
+        let new_preview_dpi = self.state.preview_render_dpi();
+        self.state
+            .rescale_zoom_for_dpi(old_preview_dpi, new_preview_dpi);
+
+        let size_changed =
+            had_content && old_width_mm > 0 && media_width > 0 && old_width_mm != media_width;
+        if size_changed {
+            let new_printable_h_mm = self.state.printable_height_mm();
+            self.state
+                .rescale_all_tracks_for_tape_height(old_printable_h_mm, new_printable_h_mm);
+            let old_w = fmt_width(old_width_mm);
+            let notice = format!(
+                "Tape cartridge changed ({old_w} mm → {width} mm). Label was rescaled to fit the new tape height — layout and print quality may differ from the original."
+            );
+            self.state.tape_change_notice = Some(notice);
+            self.state.status_message = format!(
+                "Tape changed ({old_w} mm → {width} mm) — rescaled to fit; review before printing"
+            );
+        } else if from_tape_swap_during_print {
+            let notice = format!(
+                "Tape cartridge updated ({width} mm {media_type}). Printer refreshed automatically — click Print again to confirm."
+            );
+            self.state.tape_change_notice = Some(notice);
+            self.state.status_message =
+                format!("Tape updated ({width} mm {media_type}) — refreshed automatically");
+        }
+
+        if self.state.tape_width_px != old_px
+            || self.state.target_dpi() != old_dpi
+            || self.state.tape_width_mm != old_width_mm
+            || new_preview_dpi != old_preview_dpi
+        {
+            self.state.mark_all_tracks_dirty();
+            self.state.print_preview.needs_refresh = true;
+        }
+        if initial_blank {
+            self.state.document_session.reset(&self.state.document());
         }
     }
 
@@ -823,6 +905,7 @@ impl PtouchApp {
         let pages = raster_rows;
 
         let total = pages.len();
+        self.state.tape_change_notice = None;
         let cancellation = ptouch_core::CancellationToken::default();
         self.state.cancellation = Some(cancellation.clone());
         let bluetooth = self.state.printer_target.is_bluetooth();

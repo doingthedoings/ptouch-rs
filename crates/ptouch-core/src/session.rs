@@ -608,9 +608,17 @@ impl<T: Transport> PrinterSession<T> {
             }
         }
 
-        if opts.quality != protocol::PrintQuality::Standard
-            && !self.profile.flags.contains(DeviceFlags::LEGACY_HIRES)
-        {
+        let supports_quality = match opts.quality {
+            protocol::PrintQuality::Standard => true,
+            protocol::PrintQuality::HighRes => {
+                self.profile.flags.contains(DeviceFlags::LEGACY_HIRES)
+                    || self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
+            }
+            protocol::PrintQuality::Draft => {
+                self.profile.flags.contains(DeviceFlags::LEGACY_HIRES)
+            }
+        };
+        if !supports_quality {
             return Err(PtouchError::UnsupportedQuality(
                 self.profile.name.to_string(),
             ));
@@ -3000,5 +3008,61 @@ mod tests {
         assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x41, 0x01]));
         assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x4B, 0x0C]));
         assert!(session.transport.reads.borrow().is_empty());
+    }
+
+    #[test]
+    fn e560bt_bluetooth_accepts_high_res_180x360_and_rejects_draft() {
+        let mut session = PrinterSession::new(
+            ScriptedTransport::new(),
+            ModelProfile::e560bt_bluetooth(),
+        );
+        let mut init_reply = [0u8; STATUS_PACKET_SIZE];
+        init_reply[..5].copy_from_slice(&[0x80, 0x20, 0x42, 0x30, 0x7f]); // PT-E560BT
+        init_reply[10] = 24;
+        init_reply[11] = 1;
+        session.transport.status_reply.set(Some(init_reply));
+        session.init().unwrap();
+        session.transport.writes.borrow_mut().clear();
+
+        let phase_packet = |status_type: u8, phase_type: u8| {
+            let mut pkt = init_reply;
+            pkt[18] = status_type;
+            pkt[19] = phase_type;
+            pkt.to_vec()
+        };
+        session.transport.reads.borrow_mut().extend([
+            phase_packet(6, 1),
+            phase_packet(1, 0),
+            phase_packet(6, 0),
+        ]);
+
+        // HighRes (180x360 dpi) must succeed and set ESC i K bit 6 (0x40).
+        session
+            .print_raster(
+                &[vec![0xFF; 16]],
+                false,
+                false,
+                false,
+                false,
+                protocol::PrintQuality::HighRes,
+            )
+            .unwrap();
+        let sent: Vec<Vec<u8>> = session.transport.writes.borrow_mut().drain(..).collect();
+        assert!(sent
+            .iter()
+            .any(|c| c.len() == 4 && c[..3] == [0x1B, 0x69, 0x4B] && (c[3] & 0x40) != 0));
+
+        // Draft is not supported on PT-E560BT.
+        let err = session
+            .print_raster(
+                &[vec![0xFF; 16]],
+                false,
+                false,
+                false,
+                false,
+                protocol::PrintQuality::Draft,
+            )
+            .unwrap_err();
+        assert!(matches!(err, PtouchError::UnsupportedQuality(_)));
     }
 }
