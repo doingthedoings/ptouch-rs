@@ -45,6 +45,7 @@ mod session_prefs;
 mod startup;
 mod state;
 mod symbols;
+mod templates_dialog;
 mod theme;
 mod tracks;
 mod widgets;

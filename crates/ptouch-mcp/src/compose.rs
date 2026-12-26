@@ -9,11 +9,13 @@ use image::{ImageBuffer, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 
 use ptouch_core::tape;
+use ptouch_render::barcode::{BarcodeSpec, BarcodeSymbology};
 use ptouch_render::bitmap::LabelBitmap;
 use ptouch_render::document::{
     ContentBox, DOCUMENT_VERSION, LabelDocument, LabelElement, LabelObject, ObjectContent,
     PositionMode, TextBox, VerticalAlign, render_document_with_margins,
 };
+use ptouch_render::frame::FrameKind;
 use ptouch_render::icons::find_icon;
 use ptouch_render::image_loader::{BinarizeMode, ImageToneOptions, load_layer_from_reader};
 use ptouch_render::object_layout::{LayoutOptions, resolve as resolve_object_layout};
@@ -22,6 +24,10 @@ use ptouch_render::studio_project::{
     LoadedProject, LoadedTrack, MIN_MANUAL_WIDTH_MM, parse_studio_project, serialize_studio_project,
 };
 use ptouch_render::styled_text::{StyleSpan, TextStyle};
+use ptouch_render::templates::{
+    make_barcode_object, make_outer_frame_object, parse_frame_kind, parse_qr_ecc, parse_symbology,
+    wifi_qr_payload,
+};
 use ptouch_render::text::{DEFAULT_LINE_SPACING, TextAlign, TextEffect, TextRenderer};
 
 /// Declarative input for composing a batch of labels in one tool call.
@@ -78,6 +84,42 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct BarcodeInput {
+    /// Symbology: `"qr_code"`, `"data_matrix"`, `"code128"`, `"code39"`, `"code93"`,
+    /// `"ean13"`, `"ean8"`, `"upc_a"`, `"itf"`, `"codabar"`.
+    pub symbology: String,
+    pub data: String,
+    /// `"right"` (default) or `"left"`.
+    #[serde(default)]
+    pub position: Option<String>,
+    /// Height fraction of usable tape height (`0.45..=0.96`, default `0.90`).
+    #[serde(default)]
+    pub scale: Option<f64>,
+    #[serde(default)]
+    pub ecc_level: Option<String>,
+    #[serde(default)]
+    pub human_readable: Option<bool>,
+    #[serde(default)]
+    pub check_digit: Option<bool>,
+    #[serde(default)]
+    pub bearer_bar: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WifiQrInput {
+    pub ssid: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub security: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+    /// `"left"` (default for Wi-Fi cards) or `"right"`.
+    #[serde(default)]
+    pub position: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct LabelSpec {
     #[serde(default)]
     pub name: Option<String>,
@@ -113,9 +155,21 @@ pub struct LabelSpec {
     pub image_shading: Option<String>,
     #[serde(default)]
     pub image_threshold: Option<u8>,
+    /// Optional native 1D/2D barcode or QR code attached to this label.
+    #[serde(default)]
+    pub barcode: Option<BarcodeInput>,
+    /// Convenience structured Wi-Fi QR code (`WIFI:T:WPA;S:...;P:...;;`).
+    #[serde(default)]
+    pub wifi_qr: Option<WifiQrInput>,
     /// Text outline border: `"none"`, `"solid"`, `"dashed"`, `"dotted"`.
     #[serde(default)]
     pub border: Option<String>,
+    /// Full outer label frame wrapping text + icon + barcode together:
+    /// `"none"`, `"simple"`, `"double"`, `"thick_thin"`, `"rounded"`, `"chamfered"`,
+    /// `"notched"`, `"brackets"`, `"stitched"`, `"corner_stars"`, `"corner_diamonds"`,
+    /// `"corner_scrolls"`, `"pearl_border"`, `"scalloped"`, `"badge"`.
+    #[serde(default)]
+    pub label_frame: Option<String>,
     #[serde(default)]
     pub width_mm: Option<f64>,
     #[serde(default)]
@@ -407,6 +461,66 @@ fn build_text_object(
     Ok((obj, width_mm))
 }
 
+fn build_barcode_for_spec(
+    spec: &LabelSpec,
+    inner_h_mm: f64,
+    printable_h_mm: f64,
+) -> Result<Option<(LabelObject, f64, bool)>, String> {
+    if let Some(wifi) = &spec.wifi_qr {
+        let mut bc = BarcodeSpec::for_symbology(BarcodeSymbology::QrCode);
+        bc.data = wifi_qr_payload(
+            &wifi.ssid,
+            &wifi.password,
+            wifi.security.as_deref().unwrap_or("WPA"),
+            wifi.hidden,
+        );
+        bc.quiet_zone = true;
+        let side = (inner_h_mm * 0.92).clamp(6.0, 30.0);
+        let obj = make_barcode_object(bc, 0.0, (printable_h_mm - side) * 0.5, side, side)?;
+        let on_left = !wifi
+            .position
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("right"));
+        return Ok(Some((obj, side, on_left)));
+    }
+    let Some(bc_in) = &spec.barcode else {
+        return Ok(None);
+    };
+    let sym = parse_symbology(&bc_in.symbology).ok_or_else(|| {
+        format!(
+            "Unknown barcode symbology '{}'. Valid: qr_code, data_matrix, code128, code39, code93, ean13, ean8, upc_a, itf, codabar",
+            bc_in.symbology
+        )
+    })?;
+    let mut bc = BarcodeSpec::for_symbology(sym);
+    bc.data = bc_in.data.clone();
+    if let Some(hr) = bc_in.human_readable {
+        bc.human_readable = hr;
+    }
+    if let Some(cd) = bc_in.check_digit {
+        bc.check_digit = cd;
+    }
+    if let Some(bb) = bc_in.bearer_bar {
+        bc.bearer_bar = bb;
+    }
+    if let Some(ecc) = bc_in.ecc_level.as_deref() {
+        bc.ecc_level = parse_qr_ecc(ecc);
+    }
+    let scale = bc_in.scale.unwrap_or(0.90).clamp(0.45, 0.96);
+    let bh = (inner_h_mm * scale).max(5.0);
+    let bw = if sym.is_2d() {
+        bh
+    } else {
+        (bh * 2.4).clamp(22.0, 56.0)
+    };
+    let obj = make_barcode_object(bc, 0.0, (printable_h_mm - bh) * 0.5, bw, bh)?;
+    let on_left = bc_in
+        .position
+        .as_deref()
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("left"));
+    Ok(Some((obj, bw, on_left)))
+}
+
 /// Compose a complete multi-track studio project from a declarative request.
 pub fn compose_batch(req: &ComposeRequest) -> Result<ComposeOutput, String> {
     if req.labels.is_empty() {
@@ -445,8 +559,10 @@ pub fn compose_batch(req: &ComposeRequest) -> Result<ComposeOutput, String> {
     struct BuiltTrack {
         track: LoadedTrack,
         natural_width_mm: f64,
-        has_right_icon: bool,
-        icon_elem_idx: Option<usize>,
+        right_elem_idx: Option<usize>,
+        outer_frame: Option<FrameKind>,
+        frame_inset_mm: f64,
+        track_h_mm: f64,
         double_height: bool,
     }
 
@@ -462,6 +578,10 @@ pub fn compose_batch(req: &ComposeRequest) -> Result<ComposeOutput, String> {
         } else {
             single_h_mm
         };
+        let outer_frame = spec.label_frame.as_deref().and_then(parse_frame_kind);
+        let frame_inset_mm = if outer_frame.is_some() { 1.5 } else { 0.0 };
+        let inner_h_mm = (h_mm - 2.0 * frame_inset_mm).max(4.0);
+
         let icon_on_left = spec
             .icon_position
             .as_deref()
@@ -480,23 +600,31 @@ pub fn compose_batch(req: &ComposeRequest) -> Result<ComposeOutput, String> {
             0.0
         };
 
-        let graphic = build_graphic_object(spec, h_mm, dpi)?;
-        let icon_reserved_w = graphic
-            .as_ref()
-            .map(|(_, iw, _)| *iw + gap_mm)
-            .unwrap_or(0.0);
+        let mut graphic = build_graphic_object(spec, inner_h_mm, dpi)?;
+        if let Some((ref mut ico, _, ih)) = graphic {
+            ico.frame.y_mm = ((h_mm - ih) * 0.5).max(0.0);
+        }
+        let barcode = build_barcode_for_spec(spec, inner_h_mm, h_mm)?;
+
+        let mut reserved_w = frame_inset_mm * 2.0;
+        if let Some((_, iw, _)) = &graphic {
+            reserved_w += *iw + gap_mm;
+        }
+        if let Some((_, bw, _)) = &barcode {
+            reserved_w += *bw + gap_mm;
+        }
         let width_budget = spec
             .width_mm
             .or(explicit_uniform_mm)
             .or(req.max_width_mm)
-            .map(|budget| (budget - extra_m - icon_reserved_w).max(8.0));
+            .map(|budget| (budget - extra_m - reserved_w).max(8.0));
 
         let text_str = spec.text.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let text_obj = match text_str {
+        let mut text_obj = match text_str {
             Some(t) => Some(build_text_object(
                 spec,
                 t,
-                h_mm,
+                inner_h_mm,
                 batch_has_multiline,
                 width_budget,
                 &base_doc,
@@ -504,53 +632,67 @@ pub fn compose_batch(req: &ComposeRequest) -> Result<ComposeOutput, String> {
             )?),
             None => None,
         };
-        if graphic.is_none() && text_obj.is_none() {
+        if let Some((ref mut txt, _)) = text_obj {
+            txt.frame.y_mm = ((h_mm - txt.frame.height_mm) * 0.5).max(0.0);
+        }
+
+        if graphic.is_none() && text_obj.is_none() && barcode.is_none() {
             return Err(format!(
-                "Label {} ('{name}') must specify text, icon_id, icon_svg, or image_path",
+                "Label {} ('{name}') must specify text, icon_id, icon_svg, image_path, barcode, or wifi_qr",
                 idx + 1
             ));
         }
 
-        let mut elements: Vec<LabelElement> = Vec::new();
-        let mut cursor_x = 0.0_f64;
-        let mut icon_elem_idx = None;
-        let mut has_right_icon = false;
+        // Order elements left-to-right: [left barcode] [left icon] [text] [right icon] [right barcode]
+        let mut left_items: Vec<(LabelObject, f64)> = Vec::new();
+        let mut center_items: Vec<(LabelObject, f64)> = Vec::new();
+        let mut right_items: Vec<(LabelObject, f64)> = Vec::new();
 
-        match (icon_on_left, text_obj, graphic) {
-            (true, Some((mut txt, tw)), Some((mut ico, iw, _))) => {
-                ico.frame.x_mm = cursor_x;
-                cursor_x += iw + gap_mm;
-                txt.frame.x_mm = cursor_x;
-                cursor_x += tw;
-                icon_elem_idx = Some(0);
-                elements.push(LabelElement::Object(ico));
-                elements.push(LabelElement::Object(txt));
+        if let Some((bc, bw, on_left)) = barcode {
+            if on_left {
+                left_items.push((bc, bw));
+            } else {
+                right_items.push((bc, bw));
             }
-            (false, Some((mut txt, tw)), Some((mut ico, iw, _))) => {
-                txt.frame.x_mm = cursor_x;
-                cursor_x += tw + gap_mm;
-                ico.frame.x_mm = cursor_x;
-                cursor_x += iw;
-                has_right_icon = true;
-                icon_elem_idx = Some(1);
-                elements.push(LabelElement::Object(txt));
-                elements.push(LabelElement::Object(ico));
+        }
+        if let Some((ico, iw, _)) = graphic {
+            if icon_on_left {
+                left_items.push((ico, iw));
+            } else {
+                right_items.push((ico, iw));
             }
-            (_, Some((mut txt, tw)), None) => {
-                txt.frame.x_mm = 0.0;
-                cursor_x = tw;
-                elements.push(LabelElement::Object(txt));
-            }
-            (_, None, Some((mut ico, iw, _))) => {
-                ico.frame.x_mm = 0.0;
-                cursor_x = iw;
-                icon_elem_idx = Some(0);
-                elements.push(LabelElement::Object(ico));
-            }
-            (_, None, None) => unreachable!(),
+        }
+        if let Some((txt, tw)) = text_obj {
+            center_items.push((txt, tw));
         }
 
-        let natural_w = (cursor_x + extra_m).max(MIN_MANUAL_WIDTH_MM);
+        let mut elements: Vec<LabelElement> = Vec::new();
+        let mut cursor_x = frame_inset_mm;
+        let mut first = true;
+        let mut right_elem_idx = None;
+
+        for (mut obj, w) in left_items.into_iter().chain(center_items.into_iter()) {
+            if !first {
+                cursor_x += gap_mm;
+            }
+            obj.frame.x_mm = cursor_x;
+            cursor_x += w;
+            first = false;
+            elements.push(LabelElement::Object(obj));
+        }
+        for (mut obj, w) in right_items {
+            if !first {
+                cursor_x += gap_mm;
+            }
+            obj.frame.x_mm = cursor_x;
+            cursor_x += w;
+            first = false;
+            right_elem_idx = Some(elements.len());
+            elements.push(LabelElement::Object(obj));
+        }
+
+        let inner_total_w = cursor_x + frame_inset_mm;
+        let natural_w = (inner_total_w + extra_m).max(MIN_MANUAL_WIDTH_MM);
 
         let track = LoadedTrack {
             name,
@@ -567,14 +709,16 @@ pub fn compose_batch(req: &ComposeRequest) -> Result<ComposeOutput, String> {
         built.push(BuiltTrack {
             track,
             natural_width_mm: natural_w,
-            has_right_icon,
-            icon_elem_idx,
+            right_elem_idx,
+            outer_frame,
+            frame_inset_mm,
+            track_h_mm: h_mm,
             double_height: spec.double_height,
         });
     }
 
     // Apply uniform_width_mm ("auto_match" or explicit mm) so drawer labels
-    // match in length and right-aligned icons line up cleanly across every track!
+    // match in length and right-aligned icons/barcodes line up cleanly across every track!
     let uniform_target: Option<f64> = match &req.uniform_width_mm {
         Some(serde_json::Value::String(s)) if s.trim().eq_ignore_ascii_case("auto_match") => {
             let max_w = built
@@ -590,21 +734,51 @@ pub fn compose_batch(req: &ComposeRequest) -> Result<ComposeOutput, String> {
     let mut final_tracks: Vec<LoadedTrack> = Vec::new();
     for mut item in built {
         let target_w = item.track.manual_width_mm.or(uniform_target);
-        if let Some(tw) = target_w {
-            let tw = tw.max(item.natural_width_mm);
-            item.track.manual_width_mm = Some(tw);
-            let (ml, mr) = item.track.effective_margins_mm();
-            // Push right-side icon flush to the right usable edge so every
-            // drawer label's icon lines up vertically across the whole batch.
-            if item.has_right_icon
-                && let Some(idx) = item.icon_elem_idx
-                && let Some(LabelElement::Object(ico)) = item.track.elements.get_mut(idx)
-            {
-                let usable_w = (tw - ml - mr).max(ico.frame.width_mm);
-                let new_x = (usable_w - ico.frame.width_mm).max(ico.frame.x_mm);
-                ico.frame.x_mm = new_x;
+        let (ml, mr) = item.track.effective_margins_mm();
+        let final_total_w = match target_w {
+            Some(tw) => {
+                let tw = tw.max(item.natural_width_mm);
+                item.track.manual_width_mm = Some(tw);
+                tw
             }
+            None => {
+                if item.outer_frame.is_some() {
+                    let tw = item.natural_width_mm.ceil();
+                    item.track.manual_width_mm = Some(tw);
+                    tw
+                } else {
+                    item.natural_width_mm
+                }
+            }
+        };
+        let usable_w = (final_total_w - ml - mr).max(4.0);
+
+        // Push rightmost icon/barcode flush to the right usable edge (minus frame inset)
+        // so every label's right badge lines up vertically across the whole batch.
+        if target_w.is_some()
+            && let Some(idx) = item.right_elem_idx
+            && let Some(LabelElement::Object(right_obj)) = item.track.elements.get_mut(idx)
+        {
+            let new_x = (usable_w - item.frame_inset_mm - right_obj.frame.width_mm)
+                .max(right_obj.frame.x_mm);
+            right_obj.frame.x_mm = new_x;
         }
+
+        // Insert optional full outer label frame behind all elements (index 0).
+        if let Some(fk) = item.outer_frame {
+            item.track.elements.insert(
+                0,
+                LabelElement::Object(make_outer_frame_object(
+                    fk,
+                    0.0,
+                    0.0,
+                    usable_w,
+                    item.track_h_mm,
+                    0.4,
+                )),
+            );
+        }
+
         let is_double = item.double_height;
         let companion_name = format!("{} (Bottom)", item.track.name);
         final_tracks.push(item.track);
@@ -855,7 +1029,10 @@ mod tests {
                     icon_scale: Some(0.85),
                     image_shading: None,
                     image_threshold: None,
+                    barcode: None,
+                    wifi_qr: None,
                     border: Some("solid".into()),
+                    label_frame: None,
                     width_mm: None,
                     margin_left_mm: Some(2.0),
                     margin_right_mm: Some(2.0),
@@ -876,7 +1053,10 @@ mod tests {
                     icon_scale: Some(0.85),
                     image_shading: None,
                     image_threshold: None,
+                    barcode: None,
+                    wifi_qr: None,
                     border: Some("solid".into()),
+                    label_frame: None,
                     width_mm: None,
                     margin_left_mm: Some(2.0),
                     margin_right_mm: Some(2.0),
@@ -933,7 +1113,10 @@ mod tests {
                 icon_scale: Some(0.82),
                 image_shading: None,
                 image_threshold: None,
+                barcode: None,
+                wifi_qr: None,
                 border: None,
+                label_frame: Some("rounded".into()),
                 width_mm: None,
                 margin_left_mm: Some(2.0),
                 margin_right_mm: Some(2.0),

@@ -1439,6 +1439,7 @@ impl PtouchApp {
             self.submit_vernier_calibration_print(strip, verify_current);
         }
         crate::symbols::show_symbol_picker(&ctx, &mut self.state);
+        crate::templates_dialog::show_templates_dialog(&ctx, &mut self.state);
         crate::font_preview::show_font_manager(&ctx, &mut self.state);
         self.handle_print_preview(&ctx);
         self.handle_screenshot_capture(&ctx);

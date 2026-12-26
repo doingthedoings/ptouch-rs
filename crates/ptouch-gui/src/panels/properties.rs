@@ -2589,6 +2589,44 @@ fn show_barcode_properties(
         changed |= ui.checkbox(&mut spec.bearer_bar, "Bearer bars").changed();
     }
     if spec.symbology == BarcodeSymbology::QrCode {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Quick format:");
+            if ui
+                .small_button("Wi-Fi")
+                .on_hover_text("Fill a standard WIFI:T:WPA;S:...;P:...;; template payload")
+                .clicked()
+            {
+                spec.data = ptouch_render::templates::wifi_qr_payload(
+                    "MyNetwork",
+                    "MyPassword",
+                    "WPA",
+                    false,
+                );
+                changed = true;
+            }
+            if ui
+                .small_button("URL")
+                .on_hover_text("Fill an https:// URL payload")
+                .clicked()
+            {
+                spec.data = "https://example.com".into();
+                changed = true;
+            }
+            if ui
+                .small_button("vCard")
+                .on_hover_text("Fill a standard vCard 3.0 contact QR payload")
+                .clicked()
+            {
+                spec.data = ptouch_render::templates::vcard_qr_payload(
+                    "Mike",
+                    Some("Workshop"),
+                    Some("+1-555-0100"),
+                    None,
+                    None,
+                );
+                changed = true;
+            }
+        });
         ui.horizontal(|ui| {
             ui.label("Error correction:");
             egui::ComboBox::from_id_salt("qr_ecc_level")

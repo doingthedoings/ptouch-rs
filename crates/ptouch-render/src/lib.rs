@@ -29,6 +29,7 @@ pub mod studio_project;
 pub mod styled_text;
 pub mod surface;
 pub mod table;
+pub mod templates;
 pub mod text;
 pub mod vernier;
 

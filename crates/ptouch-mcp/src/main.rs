@@ -16,9 +16,11 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+use ptouch_render::document::{DOCUMENT_VERSION, LabelDocument};
 use ptouch_render::font::list_fonts;
 use ptouch_render::icons::{SymbolCategory, UNICODE_SYMBOLS, VECTOR_ICONS, search_icons};
-use ptouch_render::studio_project::parse_studio_project;
+use ptouch_render::studio_project::{parse_studio_project, serialize_studio_project};
+use ptouch_render::templates::{LabelTemplate, generate_template_tracks};
 
 use crate::compose::{
     ComposeRequest, compose_batch, preview_png_path_for, printable_height_mm,
@@ -131,7 +133,35 @@ fn tool_definitions() -> Value {
                                 "icon_scale": { "type": "number", "description": "Icon height fraction of printable tape (0.35..0.96, default 0.82)." },
                                 "image_shading": { "type": "string", "enum": ["threshold", "hybrid", "floyd_steinberg", "atkinson", "bayer4x4", "halftone"] },
                                 "image_threshold": { "type": "integer", "minimum": 1, "maximum": 254 },
-                                "border": { "type": "string", "enum": ["none", "solid", "dashed", "dotted"] },
+                                "barcode": {
+                                    "type": "object",
+                                    "description": "Attach a native 1D/2D barcode or QR code (qr_code, data_matrix, code128, code39, code93, ean13, ean8, upc_a, itf, codabar).",
+                                    "required": ["symbology", "data"],
+                                    "properties": {
+                                        "symbology": { "type": "string", "enum": ["qr_code", "data_matrix", "code128", "code39", "code93", "ean13", "ean8", "upc_a", "itf", "codabar"] },
+                                        "data": { "type": "string" },
+                                        "position": { "type": "string", "enum": ["right", "left"] },
+                                        "scale": { "type": "number" },
+                                        "ecc_level": { "type": "string", "enum": ["low", "medium", "quartile", "high"] },
+                                        "human_readable": { "type": "boolean" },
+                                        "check_digit": { "type": "boolean" },
+                                        "bearer_bar": { "type": "boolean" }
+                                    }
+                                },
+                                "wifi_qr": {
+                                    "type": "object",
+                                    "description": "Auto-format a scannable Wi-Fi QR code (WIFI:T:WPA;S:...;P:...;;).",
+                                    "required": ["ssid"],
+                                    "properties": {
+                                        "ssid": { "type": "string" },
+                                        "password": { "type": "string" },
+                                        "security": { "type": "string", "enum": ["WPA", "WEP", "nopass"] },
+                                        "hidden": { "type": "boolean" },
+                                        "position": { "type": "string", "enum": ["left", "right"] }
+                                    }
+                                },
+                                "border": { "type": "string", "enum": ["none", "solid", "dashed", "dotted"], "description": "Outline border around the text block only." },
+                                "label_frame": { "type": "string", "enum": ["none", "simple", "double", "thick_thin", "rounded", "chamfered", "notched", "brackets", "stitched", "corner_stars", "corner_diamonds", "corner_scrolls", "pearl_border", "scalloped", "badge"], "description": "Full outer frame wrapping text, icon, and barcode together on the label." },
                                 "width_mm": { "type": "number", "description": "Optional per-label manual width in mm." },
                                 "margin_left_mm": { "type": "number" },
                                 "margin_right_mm": { "type": "number" },
@@ -174,6 +204,30 @@ fn tool_definitions() -> Value {
                         "description": "Optional Print Preview margin preset to pre-select in ptouch-gui."
                     }
                 }
+            }
+        },
+        {
+            "name": "ptouch_generate_template",
+            "description": "Generate industry-standard printable labels and identifier tags (Wi-Fi QR cards, IT/Asset barcode tags, TIA-606 fold-over cable flags, 360-degree cable wraps, exact-pitch RJ45/Keystone/DIN-rail/terminal port strips, ANSI Z535 safety warning tags, electronics/SMD parts bin tags with DataMatrix/QR, and auto-incrementing serialized batches), render a 1-bit contact-sheet preview PNG, and push live into ptouch-gui.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["template"],
+                "properties": {
+                    "template": {
+                        "type": "string",
+                        "enum": ["wifi_qr", "asset_tag", "cable_flag", "cable_wrap", "port_strip", "safety_tag", "component_bin", "serialized_batch"],
+                        "description": "Industry template type to generate."
+                    },
+                    "tape_width_mm": { "type": "integer", "description": "Tape width in mm (defaults to live GUI tape width or 24)." },
+                    "dpi": { "type": "integer", "description": "Printhead DPI (180 or 360)." },
+                    "high_res_180x360": { "type": "boolean" },
+                    "push_to_gui": { "type": "boolean", "description": "Push live into running ptouch-gui (default true)." },
+                    "append_to_gui": { "type": "boolean", "description": "Append below existing tracks (default false)." },
+                    "launch_gui_if_closed": { "type": "boolean" },
+                    "open_print_preview": { "type": "boolean" },
+                    "save_path": { "type": "string" }
+                },
+                "additionalProperties": true
             }
         },
         {
@@ -472,6 +526,172 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
             Ok(json!({ "content": content }))
         }
 
+        "ptouch_generate_template" => {
+            let live = live_gui_status();
+            let tape_width_mm = args
+                .get("tape_width_mm")
+                .and_then(Value::as_u64)
+                .map(|v| v as u8)
+                .or_else(|| {
+                    live.as_ref()
+                        .and_then(|l| l.get("media_width_mm"))
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u8)
+                })
+                .unwrap_or(24);
+            let dpi = args
+                .get("dpi")
+                .and_then(Value::as_u64)
+                .map(|v| v as u16)
+                .or_else(|| {
+                    live.as_ref()
+                        .and_then(|l| l.get("dpi"))
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u16)
+                })
+                .unwrap_or(180);
+            let high_res_180x360 = args
+                .get("high_res_180x360")
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    live.as_ref()
+                        .and_then(|l| l.get("high_res_180x360"))
+                        .and_then(Value::as_bool)
+                })
+                .unwrap_or(dpi == 180);
+            let push_to_gui = args
+                .get("push_to_gui")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let append_to_gui = args
+                .get("append_to_gui")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let launch_if_closed = args
+                .get("launch_gui_if_closed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let open_preview = args
+                .get("open_print_preview")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let save_path = args.get("save_path").and_then(Value::as_str);
+
+            let tpl: LabelTemplate = serde_json::from_value(args.clone())
+                .map_err(|e| format!("Invalid ptouch_generate_template arguments: {e}"))?;
+            let tracks = generate_template_tracks(&tpl, tape_width_mm, dpi)?;
+            let font_name = args
+                .get("font_name")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    live.as_ref()
+                        .and_then(|l| l.get("font_name"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("DejaVuSans")
+                .to_string();
+            let base_doc = LabelDocument {
+                version: DOCUMENT_VERSION,
+                tape_width_mm,
+                dpi,
+                font_name,
+                font_margin: 0,
+                flip_h: false,
+                flip_v: false,
+                elements: Vec::new(),
+            };
+            let toml = serialize_studio_project(&base_doc, &tracks, 0)?;
+            let saved_ptl = save_project_file(save_path, &toml)?;
+            let project = parse_studio_project(&toml)?;
+            let (single_px, _) = printable_height_mm(tape_width_mm, dpi);
+            let (summaries, png) = render_project_contact_sheet(
+                &project,
+                single_px,
+                high_res_180x360 && dpi == 180,
+                true,
+            )?;
+
+            let mut preview_png_path: Option<String> = None;
+            if let Some(bytes) = &png {
+                let p = preview_png_path_for(&saved_ptl);
+                if std::fs::write(&p, bytes).is_ok() {
+                    preview_png_path = Some(p.display().to_string());
+                }
+            }
+
+            let mut gui_synced = false;
+            let mut gui_launched = false;
+            let mut gui_note: Option<String> = None;
+            if push_to_gui {
+                if high_res_180x360 {
+                    let _ = send_request(&IpcRequest::SetPrintSettings {
+                        cut_mode: None,
+                        margin: None,
+                        copies: None,
+                        high_res_180x360: Some(true),
+                    });
+                }
+                match send_request(&IpcRequest::LoadProject {
+                    toml: toml.clone(),
+                    append: append_to_gui,
+                    open_print_preview: open_preview,
+                }) {
+                    Ok(IpcResponse::Ok { message, .. }) => {
+                        gui_synced = true;
+                        gui_note = Some(message);
+                    }
+                    Ok(IpcResponse::Error { error }) => {
+                        gui_note = Some(format!("GUI rejected load: {error}"));
+                    }
+                    Err(err) => {
+                        if launch_if_closed {
+                            match launch_gui(Some(&saved_ptl), high_res_180x360) {
+                                Ok(bin) => {
+                                    gui_launched = true;
+                                    gui_note = Some(format!(
+                                        "Launched {} with {}",
+                                        bin.display(),
+                                        saved_ptl.display()
+                                    ));
+                                }
+                                Err(e) => {
+                                    gui_note = Some(format!("{err}; launch failed: {e}"));
+                                }
+                            }
+                        } else {
+                            gui_note = Some(format!(
+                                "Saved .ptl file, but live GUI not running ({err})."
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let summary = json!({
+                "project_path": saved_ptl.display().to_string(),
+                "preview_png_path": preview_png_path,
+                "tape_width_mm": tape_width_mm,
+                "dpi": dpi,
+                "high_res_180x360": high_res_180x360,
+                "gui_synced": gui_synced,
+                "gui_launched": gui_launched,
+                "gui_note": gui_note,
+                "tracks": summaries,
+            });
+            let mut content = vec![json!({
+                "type": "text",
+                "text": serde_json::to_string_pretty(&summary).unwrap_or_default(),
+            })];
+            if let Some(bytes) = png {
+                content.push(json!({
+                    "type": "image",
+                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                    "mimeType": "image/png",
+                }));
+            }
+            Ok(json!({ "content": content }))
+        }
+
         "ptouch_render_project" => {
             let (toml, high_res) = if let Some(path_str) =
                 args.get("project_path").and_then(Value::as_str)
@@ -729,7 +949,7 @@ mod tests {
         }))
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
 
         let icons = handle_jsonrpc(json!({
             "jsonrpc": "2.0",

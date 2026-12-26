@@ -218,6 +218,7 @@ pub struct AppState {
     pub calibration_open: bool,
     /// Searchable Symbol, Signage & Vector Icon picker state.
     pub symbol_picker: crate::symbols::SymbolPickerState,
+    pub templates_dialog: crate::templates_dialog::TemplatesDialogState,
     /// Expand full printer connection picker in sidebar even while connected.
     pub connection_drawer_open: bool,
     /// The current output interval is excluded from layouts and undo history.
@@ -397,6 +398,7 @@ impl Default for AppState {
             positions_open: false,
             calibration_open: false,
             symbol_picker: Default::default(),
+            templates_dialog: Default::default(),
             connection_drawer_open: false,
             output_range: Default::default(),
             layers_view: false,

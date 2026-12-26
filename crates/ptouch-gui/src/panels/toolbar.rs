@@ -30,6 +30,7 @@ pub enum ToolbarAction {
     AddTable,
     AddBarcode(ptouch_render::barcode::BarcodeSymbology),
     OpenSymbols,
+    OpenTemplates(Option<crate::templates_dialog::TemplateTab>),
     #[allow(dead_code)]
     AddSymbol(String),
     CutMark,
@@ -245,6 +246,55 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
             .clicked()
         {
             action = Some(ToolbarAction::OpenSymbols);
+        }
+        ui.add_enabled_ui(state.is_free_layout(), |ui| {
+            ui.menu_button("QR / Barcode", |ui| {
+                ui.weak("2D Matrix Codes");
+                for &sym in ptouch_render::barcode::BarcodeSymbology::TWO_D {
+                    if ui.button(sym.label()).clicked() {
+                        action = Some(ToolbarAction::AddBarcode(sym));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.weak("1D Linear Barcodes");
+                for &sym in ptouch_render::barcode::BarcodeSymbology::ONE_D {
+                    if ui.button(sym.label()).clicked() {
+                        action = Some(ToolbarAction::AddBarcode(sym));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.weak("Structured Generators");
+                if ui.button("Wi-Fi QR Card…").clicked() {
+                    action = Some(ToolbarAction::OpenTemplates(Some(
+                        crate::templates_dialog::TemplateTab::WifiQr,
+                    )));
+                    ui.close();
+                }
+                if ui.button("IT / Asset Barcode Tag…").clicked() {
+                    action = Some(ToolbarAction::OpenTemplates(Some(
+                        crate::templates_dialog::TemplateTab::AssetTag,
+                    )));
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text(
+                "Insert a scannable QR Code, Data Matrix, Code 128, Code 39, Code 93, EAN-13, EAN-8, UPC-A, ITF, or Codabar barcode",
+            );
+        });
+        if ui
+            .add(egui::Button::selectable(
+                state.templates_dialog.open,
+                "Templates…",
+            ))
+            .on_hover_text(
+                "Generate industry-standard labels: Wi-Fi QR cards, IT/Asset tags, TIA-606 cable flags & wraps, exact-pitch RJ45/DIN rail/terminal strips, ANSI safety warnings, parts bins, and serialized batches",
+            )
+            .clicked()
+        {
+            action = Some(ToolbarAction::OpenTemplates(None));
         }
         if !state.is_free_layout() && ui.button("Padding").clicked() {
             action = Some(ToolbarAction::Padding);
@@ -634,6 +684,14 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
         }
         ToolbarAction::OpenSymbols => {
             state.symbol_picker.open = !state.symbol_picker.open;
+        }
+        ToolbarAction::OpenTemplates(tab) => {
+            if let Some(t) = tab {
+                state.templates_dialog.tab = t;
+                state.templates_dialog.open = true;
+            } else {
+                state.templates_dialog.open = !state.templates_dialog.open;
+            }
         }
         ToolbarAction::AddSymbol(symbol) => {
             state.add_symbol(&symbol);
