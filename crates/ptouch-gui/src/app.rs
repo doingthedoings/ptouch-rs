@@ -786,7 +786,7 @@ impl PtouchApp {
                 std::borrow::Cow::Borrowed(&strip)
             };
             let calibrated = if self.state.calibration_enabled {
-                ptouch_render::calibration::apply_calibration(
+                ptouch_render::calibration::apply_centering_calibration(
                     &cropped,
                     feed_dpi,
                     Some(self.state.calibration.offset_mm),
@@ -1006,7 +1006,7 @@ impl PtouchApp {
         let height_px = u32::from(self.state.tape_width_px.max(24));
         let raw_bmp = ptouch_render::vernier::render_vernier_strip(strip, height_px, head_dpi, feed_dpi);
         let final_bmp = if verify_current && self.state.calibration_enabled {
-            match ptouch_render::calibration::apply_calibration(
+            match ptouch_render::calibration::apply_centering_calibration(
                 &raw_bmp,
                 feed_dpi,
                 Some(self.state.calibration.offset_mm),

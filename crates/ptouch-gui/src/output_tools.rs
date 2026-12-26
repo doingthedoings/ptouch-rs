@@ -7,7 +7,7 @@ use std::{borrow::Cow, ops::Range};
 
 use ptouch_render::{
     bitmap::LabelBitmap,
-    calibration::apply_calibration,
+    calibration::apply_centering_calibration,
     output_range::{OutputRange, apply_output_range, output_bounds},
 };
 
@@ -75,7 +75,7 @@ pub fn prepare(state: &AppState, calibrated: bool) -> Result<Cow<'_, LabelBitmap
         let offset = state
             .calibration_enabled
             .then_some(state.calibration.offset_mm);
-        apply_calibration(&cropped, state.target_dpi(), offset)
+        apply_centering_calibration(&cropped, state.target_dpi(), offset)
             .map(Cow::Owned)
             .map_err(|e| e.to_string())
     } else {
@@ -264,12 +264,13 @@ mod tests {
             state.calibration_enabled = true;
             state.calibration.offset_mm = 1.0;
             let normal = prepare(&state, false).unwrap();
-            let expected = apply_calibration(&normal, dpi, Some(1.0)).unwrap();
+            let expected = apply_centering_calibration(&normal, dpi, Some(1.0)).unwrap();
             assert_eq!(*prepare(&state, true).unwrap(), expected);
             state.calibration.offset_mm = -1.0;
             let normal = prepare(&state, false).unwrap();
             assert!(normal.width() > 0);
-            assert!(prepare(&state, true).is_err());
+            let expected_neg = apply_centering_calibration(&normal, dpi, Some(-1.0)).unwrap();
+            assert_eq!(*prepare(&state, true).unwrap(), expected_neg);
         }
     }
 

@@ -870,7 +870,8 @@ mod tests {
             state.calibration.offset_mm = offset.unwrap_or(20.0);
             let before = state.document().to_toml_string().unwrap();
             execute_action(&mut state, ToolbarAction::Print);
-            let expected = ptouch_render::calibration::apply_calibration(&bitmap, 180, offset);
+            let expected =
+                ptouch_render::calibration::apply_centering_calibration(&bitmap, 180, offset);
             if let Ok(expected) = expected {
                 let PrinterCommand::Print { raster_lines, .. } = rx.try_recv().unwrap() else {
                     panic!("expected print");

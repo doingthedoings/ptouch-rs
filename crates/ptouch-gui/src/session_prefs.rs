@@ -84,6 +84,9 @@ pub struct SessionPrefs {
     pub format_apply_all: bool,
     pub snap_enabled: bool,
     pub snap_increment_mm: f64,
+    pub calibration_enabled: bool,
+    pub calibration_name: String,
+    pub calibration_offset_mm: f64,
 }
 
 impl Default for SessionPrefs {
@@ -105,6 +108,9 @@ impl Default for SessionPrefs {
             format_apply_all: true,
             snap_enabled: true,
             snap_increment_mm: 0.1,
+            calibration_enabled: false,
+            calibration_name: String::new(),
+            calibration_offset_mm: 0.0,
         }
     }
 }
@@ -166,6 +172,9 @@ impl SessionPrefs {
             format_apply_all: state.format_apply_all,
             snap_enabled: state.snap_enabled,
             snap_increment_mm: state.snap_increment_mm,
+            calibration_enabled: state.calibration_enabled,
+            calibration_name: state.calibration.name.clone(),
+            calibration_offset_mm: state.calibration.offset_mm,
         }
         .sanitized()
     }
@@ -200,6 +209,10 @@ impl SessionPrefs {
         }
         self.snap_increment_mm = self.snap_increment_mm.clamp(0.05, 25.0);
         self.font_margin = self.font_margin.min(64);
+        if !self.calibration_offset_mm.is_finite() {
+            self.calibration_offset_mm = 0.0;
+        }
+        self.calibration_offset_mm = self.calibration_offset_mm.clamp(-100.0, 100.0);
         self
     }
 
@@ -229,6 +242,9 @@ impl SessionPrefs {
         state.format_apply_all = prefs.format_apply_all;
         state.snap_enabled = prefs.snap_enabled;
         state.snap_increment_mm = prefs.snap_increment_mm;
+        state.calibration_enabled = prefs.calibration_enabled;
+        state.calibration.name = prefs.calibration_name;
+        state.calibration.offset_mm = prefs.calibration_offset_mm;
         state.zoom_fit = true;
 
         if !prefs.font_name.is_empty()

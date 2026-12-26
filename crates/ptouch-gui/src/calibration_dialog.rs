@@ -136,7 +136,7 @@ pub fn show_calibration_dialog(
                                 .suffix(" mm"),
                         )
                         .on_hover_text(
-                            "Positive (+) shifts print away from the leading cut by adding blank space. Negative (−) trims leading blank space only (never crops ink).",
+                            "Global centering offset applied to every label. Positive (+) adds leading blank space; negative (−) trims available leading blank and pads the trailing edge as needed so ink is never clipped.",
                         );
                     if drag.changed() && state.calibration.offset_mm.abs() > 0.001 {
                         state.calibration_enabled = true;
@@ -149,15 +149,6 @@ pub fn show_calibration_dialog(
                         state.calibration.offset_mm = 0.0;
                     }
                 });
-                if state.calibration_enabled && state.calibration.offset_mm < -0.005 {
-                    ui.label(
-                        egui::RichText::new(
-                            "Note: negative offsets trim leading blank space only (enable Custom Margins on tight labels so ink isn't blocked).",
-                        )
-                        .small()
-                        .color(crate::theme::WARNING),
-                    );
-                }
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -624,10 +615,10 @@ fn draw_offset_schematic(ui: &mut egui::Ui, state: &AppState) {
     } else if effective_offset < -0.005 {
         (
             format!(
-                "{:.1} Vernier ({effective_offset:.2} mm leading blank trimmed)",
+                "{:.1} Vernier ({effective_offset:.2} mm global centering — trims left / pads right)",
                 mm_to_vernier_units(effective_offset)
             ),
-            crate::theme::WARNING,
+            crate::theme::SUCCESS,
         )
     } else {
         (
