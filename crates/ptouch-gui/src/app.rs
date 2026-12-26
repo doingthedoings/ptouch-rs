@@ -111,8 +111,11 @@ impl PtouchApp {
         if std::env::var_os("PTOUCH_GUI_OPEN_CALIBRATION").is_some() {
             app.state.calibration_open = true;
         }
-        if std::env::var_os("PTOUCH_GUI_OPEN_SYMBOLS").is_some() {
+        if let Some(val) = std::env::var_os("PTOUCH_GUI_OPEN_SYMBOLS") {
             app.state.symbol_picker.open = true;
+            if val.to_string_lossy().eq_ignore_ascii_case("arrows") {
+                app.state.symbol_picker.category = crate::symbols::SymbolCategory::Arrows;
+            }
         }
         if std::env::var_os("PTOUCH_GUI_OPEN_FONTS").is_some() {
             app.state.font_library.open_manager(
@@ -1510,6 +1513,64 @@ fn setup_fallback_fonts(ctx: &egui::Context) {
             priority: FontPriority::Lowest,
         },
     ];
+
+    // System Unicode & symbol fallback fonts (arrows, math, Greek, super/sub,
+    // technical symbols, currency, dingbats) so the Symbols picker and text
+    // inputs never show tofu boxes.
+    let symbol_groups: &[(&str, &[&str])] = &[
+        (
+            "sys_dejavu_sans",
+            &[
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                r"C:\Windows\Fonts\seguisym.ttf",
+            ],
+        ),
+        (
+            "sys_noto_symbols",
+            &[
+                "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+                "/System/Library/Fonts/Apple Symbols.ttf",
+            ],
+        ),
+        (
+            "sys_noto_symbols2",
+            &[
+                "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+            ],
+        ),
+        (
+            "sys_noto_math",
+            &[
+                "/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSansMath-Regular.ttf",
+            ],
+        ),
+        (
+            "sys_unicode_ext",
+            &[
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/adwaita/AdwaitaSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ],
+        ),
+    ];
+    for (name, candidates) in symbol_groups {
+        for path in *candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                ctx.add_font(FontInsert {
+                    name: (*name).into(),
+                    data: egui::FontData::from_owned(bytes),
+                    families: lowest_both.clone(),
+                });
+                break;
+            }
+        }
+    }
 
     // CJK fallback (DroidSansFallback, Apache-2.0)
     ctx.add_font(FontInsert {

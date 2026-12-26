@@ -847,36 +847,49 @@ pub fn show_symbol_picker(ctx: &egui::Context, state: &mut AppState) {
         .stroke(egui::Stroke::new(1.0, crate::theme::BORDER_STRONG))
         .inner_margin(egui::Margin::same(14));
 
+    let max_win = (ctx.content_rect().size() - egui::vec2(24.0, 24.0)).max(egui::vec2(380.0, 320.0));
+
     egui::Window::new("Symbols, Signage & Icons")
         .open(&mut open)
         .frame(frame)
         .fade_in(false)
         .order(egui::Order::Foreground)
-        .default_size((680.0, 520.0))
-        .min_size((460.0, 360.0))
+        .default_size((640.0_f32.min(max_win.x), 500.0_f32.min(max_win.y)))
+        .min_size((380.0, 320.0))
+        .max_size(max_win)
         .resizable(true)
         .show(ctx, |ui| {
-            // Search bar + category tabs
+            // Search bar (elastic full-width — never overlaps the hint text)
             ui.horizontal(|ui| {
                 ui.label("Search:");
+                let has_query = !state.symbol_picker.search.is_empty();
+                let reserve = if has_query { 30.0 } else { 4.0 };
+                let input_w = (ui.available_width() - reserve).max(120.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.symbol_picker.search)
-                        .desired_width(240.0)
+                        .desired_width(input_w)
                         .hint_text("e.g. ground, voltage, wifi, omega, arrow…"),
                 );
-                if !state.symbol_picker.search.is_empty()
-                    && ui.small_button("✕").on_hover_text("Clear search").clicked()
+                if has_query
+                    && ui
+                        .small_button("×")
+                        .on_hover_text("Clear search")
+                        .clicked()
                 {
                     state.symbol_picker.search.clear();
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new("Click any icon or symbol to insert onto the active label")
-                            .small()
-                            .color(crate::theme::TEXT_MUTED),
-                    );
-                });
             });
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Click any icon or symbol to insert onto the active label",
+                    )
+                    .small()
+                    .color(crate::theme::TEXT_MUTED),
+                )
+                .wrap(),
+            );
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -914,12 +927,20 @@ pub fn show_symbol_picker(ctx: &egui::Context, state: &mut AppState) {
                 })
                 .collect();
 
-            let mut budget = 14usize;
-            let scroll_h = (ui.available_height() - 52.0).max(120.0);
+            let mut budget = 18usize;
+            let footer_reserve = if state.symbol_picker.custom_error.is_some() {
+                72.0
+            } else {
+                50.0
+            };
+            let scroll_h = (ui.available_height() - footer_reserve).max(110.0);
             egui::ScrollArea::vertical()
                 .max_height(scroll_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    // Leave room for the vertical scrollbar so rows never clip on the right.
+                    let content_w = (ui.available_width() - 10.0).max(200.0);
+
                     if !matching_icons.is_empty() {
                         ui.label(
                             egui::RichText::new(format!(
@@ -931,63 +952,77 @@ pub fn show_symbol_picker(ctx: &egui::Context, state: &mut AppState) {
                             .color(crate::theme::TEXT_SECONDARY),
                         );
                         ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                            for icon in &matching_icons {
-                                let tile_size = egui::vec2(96.0, 76.0);
-                                let (rect, resp) = ui.allocate_exact_size(tile_size, egui::Sense::click());
-                                let fill = if resp.hovered() {
-                                    crate::theme::ACCENT_SUBTLE
-                                } else {
-                                    crate::theme::CARD_BG
-                                };
-                                let stroke = if resp.hovered() {
-                                    egui::Stroke::new(1.5, crate::theme::ACCENT)
-                                } else {
-                                    egui::Stroke::new(1.0, crate::theme::BORDER)
-                                };
-                                ui.painter().rect(
-                                    rect,
-                                    egui::CornerRadius::same(6),
-                                    fill,
-                                    stroke,
-                                    egui::StrokeKind::Inside,
-                                );
-                                if let Some(tex) = get_or_render_icon_thumb(ctx, icon, &mut budget) {
-                                    let img_rect = egui::Rect::from_center_size(
-                                        egui::pos2(rect.center().x, rect.top() + 26.0),
-                                        egui::vec2(38.0, 38.0),
+                        let gap = 6.0_f32;
+                        let cols = ((content_w + gap) / (92.0 + gap)).floor().max(2.0) as usize;
+                        let tile_w = ((content_w - gap * (cols as f32 - 1.0)) / cols as f32)
+                            .floor()
+                            .max(74.0);
+                        let tile_size = egui::vec2(tile_w, 74.0);
+                        for row in matching_icons.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+                                for icon in row {
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(tile_size, egui::Sense::click());
+                                    let fill = if resp.hovered() {
+                                        crate::theme::ACCENT_SUBTLE
+                                    } else {
+                                        crate::theme::CARD_BG
+                                    };
+                                    let stroke = if resp.hovered() {
+                                        egui::Stroke::new(1.5, crate::theme::ACCENT)
+                                    } else {
+                                        egui::Stroke::new(1.0, crate::theme::BORDER)
+                                    };
+                                    ui.painter().rect(
+                                        rect,
+                                        egui::CornerRadius::same(6),
+                                        fill,
+                                        stroke,
+                                        egui::StrokeKind::Inside,
                                     );
-                                    ui.painter().image(
-                                        tex.id(),
-                                        img_rect,
-                                        egui::Rect::from_min_max(
-                                            egui::Pos2::ZERO,
-                                            egui::pos2(1.0, 1.0),
-                                        ),
-                                        egui::Color32::WHITE,
+                                    if let Some(tex) =
+                                        get_or_render_icon_thumb(ctx, icon, &mut budget)
+                                    {
+                                        let img_rect = egui::Rect::from_center_size(
+                                            egui::pos2(rect.center().x, rect.top() + 26.0),
+                                            egui::vec2(36.0, 36.0),
+                                        );
+                                        ui.painter().image(
+                                            tex.id(),
+                                            img_rect,
+                                            egui::Rect::from_min_max(
+                                                egui::Pos2::ZERO,
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                    }
+                                    let caption_rect = egui::Rect::from_min_max(
+                                        egui::pos2(rect.left() + 3.0, rect.bottom() - 21.0),
+                                        egui::pos2(rect.right() - 3.0, rect.bottom() - 2.0),
                                     );
+                                    ui.painter().with_clip_rect(caption_rect).text(
+                                        caption_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        icon.name,
+                                        egui::FontId::proportional(10.0),
+                                        crate::theme::TEXT_SECONDARY,
+                                    );
+                                    if resp
+                                        .on_hover_text(format!(
+                                            "{} (Vector SVG)\nClick to insert onto active label",
+                                            icon.name
+                                        ))
+                                        .clicked()
+                                    {
+                                        insert_icon = Some(icon);
+                                    }
                                 }
-                                let caption_rect = egui::Rect::from_min_max(
-                                    egui::pos2(rect.left() + 3.0, rect.bottom() - 22.0),
-                                    egui::pos2(rect.right() - 3.0, rect.bottom() - 2.0),
-                                );
-                                ui.painter().with_clip_rect(caption_rect).text(
-                                    caption_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    icon.name,
-                                    egui::FontId::proportional(10.0),
-                                    crate::theme::TEXT_SECONDARY,
-                                );
-                                if resp
-                                    .on_hover_text(format!("{} (Vector SVG)\nClick to insert onto active label", icon.name))
-                                    .clicked()
-                                {
-                                    insert_icon = Some(icon);
-                                }
-                            }
-                        });
-                        ui.add_space(12.0);
+                            });
+                            ui.add_space(gap);
+                        }
+                        ui.add_space(6.0);
                     }
 
                     if !matching_glyphs.is_empty() {
@@ -1001,22 +1036,34 @@ pub fn show_symbol_picker(ctx: &egui::Context, state: &mut AppState) {
                             .color(crate::theme::TEXT_SECONDARY),
                         );
                         ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                            for sym in &matching_glyphs {
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(sym.glyph).size(18.0),
-                                )
-                                .min_size(egui::vec2(38.0, 36.0));
-                                if ui
-                                    .add(btn)
-                                    .on_hover_text(format!("{} ({})\nClick to insert", sym.name, sym.glyph))
-                                    .clicked()
-                                {
-                                    insert_glyph = Some(sym.glyph.to_string());
+                        let gap = 4.0_f32;
+                        let cols = ((content_w + gap) / (42.0 + gap)).floor().max(4.0) as usize;
+                        let btn_w = ((content_w - gap * (cols as f32 - 1.0)) / cols as f32)
+                            .floor()
+                            .max(36.0);
+                        let btn_size = egui::vec2(btn_w, 36.0);
+                        for row in matching_glyphs.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+                                for sym in row {
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(sym.glyph).size(18.0),
+                                    )
+                                    .min_size(btn_size);
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_text(format!(
+                                            "{} ({})\nClick to insert",
+                                            sym.name, sym.glyph
+                                        ))
+                                        .clicked()
+                                    {
+                                        insert_glyph = Some(sym.glyph.to_string());
+                                    }
                                 }
-                            }
-                        });
+                            });
+                            ui.add_space(gap);
+                        }
                     }
 
                     if matching_icons.is_empty() && matching_glyphs.is_empty() {
@@ -1028,12 +1075,12 @@ pub fn show_symbol_picker(ctx: &egui::Context, state: &mut AppState) {
                     }
                 });
 
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.separator();
             ui.add_space(4.0);
 
-            // Custom Unicode / codepoint inserter
-            ui.horizontal(|ui| {
+            // Custom Unicode / codepoint inserter (wraps cleanly at narrow widths)
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new("Any Unicode / U+XXXX:")
                         .small()
@@ -1062,10 +1109,10 @@ pub fn show_symbol_picker(ctx: &egui::Context, state: &mut AppState) {
                         Err(err) => state.symbol_picker.custom_error = Some(err),
                     }
                 }
-                if let Some(err) = &state.symbol_picker.custom_error {
-                    ui.colored_label(crate::theme::DANGER, err);
-                }
             });
+            if let Some(err) = &state.symbol_picker.custom_error {
+                ui.colored_label(crate::theme::DANGER, err);
+            }
         });
 
     state.symbol_picker.open = open;
