@@ -690,11 +690,15 @@ pub fn show_font_picker_row(
 
     let mut chosen: Option<Option<String>> = None;
     ui.horizontal(|ui| {
-        let combo_width = (ui.available_width() - 32.0).max(110.0);
+        let spacing = ui.spacing().item_spacing.x;
+        // Strictly leave room for spacing + the 26px Aa tool button so the
+        // resizable right panel can never enter a frame-by-frame width growth loop.
+        let combo_width = (ui.available_width() - 26.0 - spacing - 6.0).max(90.0);
         egui::ComboBox::from_id_salt(id_salt)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .selected_text(display_label)
             .width(combo_width)
+            .truncate()
             .height(340.0)
             .show_ui(ui, |ui| {
                 ui.set_min_width(310.0);

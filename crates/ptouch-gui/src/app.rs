@@ -2161,6 +2161,50 @@ mod tests {
         );
         assert_eq!(app.state.document_version, 4);
     }
+
+    #[test]
+    fn adding_text_does_not_grow_right_properties_panel_across_frames() {
+        use eframe::App;
+
+        let mut state = AppState {
+            available_fonts: vec!["DejaVu Sans".into(), "Liberation Mono".into()],
+            ..Default::default()
+        };
+        state.add_text();
+        let (mut app, _tx) = app(state);
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut panel_widths = Vec::new();
+        for _ in 0..30 {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut frame),
+            );
+            output.textures_delta.clear();
+            let panel_w = context
+                .memory(|m| m.area_rect(egui::Id::new("properties")))
+                .map(|r| r.width())
+                .unwrap_or(0.0);
+            panel_widths.push(panel_w);
+        }
+        let w_early = panel_widths[3];
+        let w_late = *panel_widths.last().unwrap();
+        assert!(
+            w_late < 400.0,
+            "right properties panel grew unexpectedly wide: {panel_widths:?}"
+        );
+        assert!(
+            (w_late - w_early).abs() < 1.0,
+            "right properties panel drifted across frames ({w_early} -> {w_late}): {panel_widths:?}"
+        );
+    }
 }
 
 #[cfg(test)]

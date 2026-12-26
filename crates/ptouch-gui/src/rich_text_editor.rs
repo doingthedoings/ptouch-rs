@@ -731,7 +731,9 @@ pub fn show_with_base_size(
     ui.label(RichText::new("Text format").strong());
     if let Some(flag) = apply_all_mode.as_deref_mut() {
         ui.horizontal(|ui| {
-            let btn_w = ((ui.available_width() - 6.0) * 0.5).max(88.0);
+            let spacing = ui.spacing().item_spacing.x;
+            // Keep total width strictly <= available_width() to avoid resizable panel drift.
+            let btn_w = ((ui.available_width() - spacing - 4.0) * 0.5).max(80.0);
             let all_btn = ui
                 .add_sized(
                     [btn_w, 24.0],

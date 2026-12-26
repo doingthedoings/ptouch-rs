@@ -916,7 +916,7 @@ fn show_text_object_wysiwyg_preview(
         tex
     };
 
-    let avail_w = ui.available_width().max(140.0);
+    let avail_w = (ui.available_width() - 2.0).max(120.0);
     let card_h = 54.0_f32;
     let (card_rect, resp) =
         ui.allocate_exact_size(egui::vec2(avail_w, card_h), egui::Sense::hover());
