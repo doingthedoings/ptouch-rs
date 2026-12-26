@@ -11,7 +11,7 @@
 //! - Never exposes any auto-print command: humans always review and click Print.
 
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, RwLock, mpsc};
 
 use serde::{Deserialize, Serialize};
 
@@ -116,9 +116,12 @@ pub fn socket_path() -> PathBuf {
     std::env::temp_dir().join(format!("ptouch-gui-{uid}.sock"))
 }
 
-/// Handle holding the live IPC receiver and cleaning up the socket file on drop.
+/// Handle holding the live IPC receiver, a thread-safe status cache, and
+/// cleaning up the socket file on drop.
 pub struct IpcBridge {
     pub rx: mpsc::Receiver<PendingIpc>,
+    cached_status: Arc<RwLock<Option<GuiStatusSnapshot>>>,
+    last_fingerprint: Option<StatusFingerprint>,
     #[cfg(unix)]
     sock_path: PathBuf,
 }
@@ -130,12 +133,113 @@ impl Drop for IpcBridge {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusFingerprint {
+    edit_revision: u64,
+    active_track: usize,
+    track_count: usize,
+    printer_connected: bool,
+    tape_width_mm: u8,
+    tape_width_px: u32,
+    dpi: u16,
+    high_res: bool,
+    cut_mode: &'static str,
+    margin: &'static str,
+    copies: u16,
+    calibration_enabled: bool,
+}
+
+impl StatusFingerprint {
+    fn of(state: &AppState) -> Self {
+        Self {
+            edit_revision: state.edit_revision,
+            active_track: state.active_track,
+            track_count: state.tracks.len(),
+            printer_connected: state.printer_connected,
+            tape_width_mm: state.tape_width_mm,
+            tape_width_px: state.tape_width_px,
+            dpi: state.target_dpi(),
+            high_res: state.is_high_res_180x360(),
+            cut_mode: cut_mode_key(state.print_preview.cut_mode),
+            margin: margin_key(state.print_preview.margin),
+            copies: state.print_preview.copies,
+            calibration_enabled: state.calibration_enabled,
+        }
+    }
+}
+
+/// Build a status snapshot from live [`AppState`].
+pub fn build_status_snapshot(state: &mut AppState) -> GuiStatusSnapshot {
+    state.sync_active_track_out();
+    let dpi = state.target_dpi();
+    let tracks: Vec<TrackSummary> = state
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| TrackSummary {
+            index: i,
+            name: t.name.clone(),
+            element_count: t.elements.len(),
+            manual_width_mm: t.manual_width_mm,
+            display_width_mm: t.display_width_mm(dpi),
+            custom_margins: t.custom_margins,
+            margin_left_mm: t.margin_left_mm,
+            margin_right_mm: t.margin_right_mm,
+            joined_with_next: t.joined_with_next,
+        })
+        .collect();
+    let project_toml = serialize_project_toml(&state.document(), &state.tracks, state.active_track)
+        .unwrap_or_default();
+    GuiStatusSnapshot {
+        gui_running: true,
+        printer_connected: state.printer_connected,
+        printer_model: state.printer_model.clone(),
+        media_width_mm: state.tape_width_mm,
+        media_type: state.printer_status.clone(),
+        tape_width_px: state.tape_width_px,
+        dpi,
+        high_res_180x360: state.is_high_res_180x360(),
+        quality_modes: state.printer_quality_modes,
+        cut_mode: cut_mode_key(state.print_preview.cut_mode).into(),
+        margin_preset: margin_key(state.print_preview.margin).into(),
+        copies: state.print_preview.copies,
+        font_name: state.font_name.clone(),
+        calibration_enabled: state.calibration_enabled,
+        calibration_name: state.calibration.name.clone(),
+        calibration_offset_mm: state.calibration.offset_mm,
+        active_track: state.active_track,
+        tracks,
+        project_toml,
+    }
+}
+
 impl IpcBridge {
+    /// Publish a fresh status snapshot when relevant state changed so the IPC
+    /// thread can answer `GetStatus` even while the window is occluded.
+    pub fn publish_status_if_changed(&mut self, state: &mut AppState) {
+        let fp = StatusFingerprint::of(state);
+        if self.last_fingerprint.as_ref() == Some(&fp) {
+            return;
+        }
+        let snap = build_status_snapshot(state);
+        if let Ok(mut guard) = self.cached_status.write() {
+            *guard = Some(snap);
+        }
+        self.last_fingerprint = Some(fp);
+    }
+
+    /// Force-refresh the cached snapshot (e.g. right after applying a request).
+    pub fn publish_status_now(&mut self, state: &mut AppState) {
+        self.last_fingerprint = None;
+        self.publish_status_if_changed(state);
+    }
+
     #[cfg(unix)]
     pub fn start(ctx: egui::Context) -> Option<Self> {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
+        use std::time::Duration;
 
         let path = socket_path();
         if path.exists() {
@@ -155,51 +259,115 @@ impl IpcBridge {
         };
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         let (tx, rx) = mpsc::channel::<PendingIpc>();
+        let cached_status: Arc<RwLock<Option<GuiStatusSnapshot>>> = Arc::new(RwLock::new(None));
+        let bg_cache = Arc::clone(&cached_status);
 
         let _ = std::thread::Builder::new()
             .name("ptouch-gui-ipc".into())
             .spawn(move || {
                 for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else {
+                    let Ok(stream) = stream else {
                         continue;
                     };
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-                    let mut line = String::new();
-                    let read_ok = {
-                        let mut reader = BufReader::new(&stream);
-                        reader.read_line(&mut line).is_ok()
-                    };
-                    if !read_ok || line.trim().is_empty() {
-                        continue;
-                    }
-                    let resp = match serde_json::from_str::<IpcRequest>(line.trim()) {
-                        Ok(request) => {
-                            let (reply_tx, reply_rx) = mpsc::channel();
-                            if tx.send(PendingIpc { request, reply_tx }).is_err() {
-                                break;
+                    // Handle each client on its own short-lived thread so one slow or
+                    // stalled caller can never block the accept loop (which previously
+                    // made the socket look "dead" to agents).
+                    let tx = tx.clone();
+                    let ctx = ctx.clone();
+                    let bg_cache = Arc::clone(&bg_cache);
+                    let _ = std::thread::Builder::new()
+                        .name("ptouch-gui-ipc-conn".into())
+                        .spawn(move || {
+                            let mut stream = stream;
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            let mut line = String::new();
+                            let read_ok = {
+                                let mut reader = BufReader::new(&stream);
+                                reader.read_line(&mut line).is_ok()
+                            };
+                            if !read_ok || line.trim().is_empty() {
+                                return;
                             }
-                            ctx.request_repaint();
-                            reply_rx
-                                .recv_timeout(std::time::Duration::from_secs(10))
-                                .unwrap_or_else(|_| IpcResponse::Error {
-                                    error: "ptouch-gui did not respond in time".into(),
-                                })
-                        }
-                        Err(err) => IpcResponse::Error {
-                            error: format!("Invalid IPC JSON request: {err}"),
-                        },
-                    };
-                    if let Ok(mut encoded) = serde_json::to_string(&resp) {
-                        encoded.push('\n');
-                        let _ = stream.write_all(encoded.as_bytes());
-                        let _ = stream.flush();
-                    }
+                            let resp = match serde_json::from_str::<IpcRequest>(line.trim()) {
+                                Ok(request) => {
+                                    let is_status = matches!(request, IpcRequest::GetStatus);
+                                    let queued_msg = match &request {
+                                        IpcRequest::LoadProject { toml, append, .. } => {
+                                            if let Err(err) = parse_project_toml(toml) {
+                                                let resp = IpcResponse::Error {
+                                                    error: format!("Invalid project TOML: {err}"),
+                                                };
+                                                if let Ok(mut enc) = serde_json::to_string(&resp) {
+                                                    enc.push('\n');
+                                                    let _ = stream.write_all(enc.as_bytes());
+                                                }
+                                                return;
+                                            }
+                                            Some(if *append {
+                                                "Queued labels to append in ptouch-gui"
+                                            } else {
+                                                "Queued labels for ptouch-gui"
+                                            })
+                                        }
+                                        IpcRequest::SetPrintSettings { .. } => {
+                                            Some("Queued print settings update for ptouch-gui")
+                                        }
+                                        IpcRequest::GetStatus => None,
+                                    };
+                                    let (reply_tx, reply_rx) = mpsc::channel();
+                                    if tx.send(PendingIpc { request, reply_tx }).is_err() {
+                                        return;
+                                    }
+                                    ctx.request_repaint();
+                                    // Short wait for the UI thread. GNOME/Wayland throttles frame
+                                    // callbacks for occluded or minimized windows, so never block
+                                    // callers on a repaint that may be delayed.
+                                    match reply_rx.recv_timeout(Duration::from_millis(1500)) {
+                                        Ok(r) => r,
+                                        Err(_) if is_status => {
+                                            match bg_cache.read().ok().and_then(|g| g.clone()) {
+                                                Some(snap) => IpcResponse::Ok {
+                                                    message: "OK (cached; window not repainting)"
+                                                        .into(),
+                                                    data: serde_json::to_value(snap).ok(),
+                                                },
+                                                None => IpcResponse::Error {
+                                                    error: "ptouch-gui is still starting up".into(),
+                                                },
+                                            }
+                                        }
+                                        Err(_) => IpcResponse::Ok {
+                                            message: format!(
+                                                "{} (will apply as soon as the window repaints)",
+                                                queued_msg.unwrap_or("Queued request")
+                                            ),
+                                            data: Some(serde_json::json!({
+                                                "queued_for_repaint": true,
+                                            })),
+                                        },
+                                    }
+                                }
+                                Err(err) => IpcResponse::Error {
+                                    error: format!("Invalid IPC JSON request: {err}"),
+                                },
+                            };
+                            if let Ok(mut encoded) = serde_json::to_string(&resp) {
+                                encoded.push('\n');
+                                let _ = stream.write_all(encoded.as_bytes());
+                                let _ = stream.flush();
+                            }
+                        });
                 }
             });
 
         log::info!("Live IPC bridge listening on {}", path.display());
-        Some(Self { rx, sock_path: path })
+        Some(Self {
+            rx,
+            cached_status,
+            last_fingerprint: None,
+            sock_path: path,
+        })
     }
 
     #[cfg(not(unix))]
@@ -212,59 +380,10 @@ impl IpcBridge {
 pub fn handle_request(state: &mut AppState, request: IpcRequest) -> IpcResponse {
     match request {
         IpcRequest::GetStatus => {
-            state.sync_active_track_out();
-            let dpi = state.target_dpi();
-            let tracks: Vec<TrackSummary> = state
-                .tracks
-                .iter()
-                .enumerate()
-                .map(|(i, t)| TrackSummary {
-                    index: i,
-                    name: t.name.clone(),
-                    element_count: t.elements.len(),
-                    manual_width_mm: t.manual_width_mm,
-                    display_width_mm: t.display_width_mm(dpi),
-                    custom_margins: t.custom_margins,
-                    margin_left_mm: t.margin_left_mm,
-                    margin_right_mm: t.margin_right_mm,
-                    joined_with_next: t.joined_with_next,
-                })
-                .collect();
-            let project_toml =
-                serialize_project_toml(&state.document(), &state.tracks, state.active_track)
-                    .unwrap_or_default();
-            let snap = GuiStatusSnapshot {
-                gui_running: true,
-                printer_connected: state.printer_connected,
-                printer_model: state.printer_model.clone(),
-                media_width_mm: state.tape_width_mm,
-                media_type: state
-                    .preview_status
-                    .as_ref()
-                    .map(|s| s.media_type_name().to_string()),
-                tape_width_px: state.tape_width_px,
-                dpi: state.target_dpi(),
-                high_res_180x360: state.is_high_res_180x360(),
-                quality_modes: state.printer_quality_modes,
-                cut_mode: cut_mode_key(state.print_preview.cut_mode).into(),
-                margin_preset: margin_key(state.print_preview.margin).into(),
-                copies: state.print_preview.copies,
-                font_name: state.font_name.clone(),
-                calibration_enabled: state.calibration_enabled,
-                calibration_name: state.calibration.name.clone(),
-                calibration_offset_mm: state.calibration.offset_mm,
-                active_track: state.active_track,
-                tracks,
-                project_toml,
-            };
-            match serde_json::to_value(snap) {
-                Ok(val) => IpcResponse::Ok {
-                    message: "ok".into(),
-                    data: Some(val),
-                },
-                Err(err) => IpcResponse::Error {
-                    error: err.to_string(),
-                },
+            let snap = build_status_snapshot(state);
+            IpcResponse::Ok {
+                message: "OK".into(),
+                data: serde_json::to_value(snap).ok(),
             }
         }
         IpcRequest::LoadProject {

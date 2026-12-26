@@ -149,6 +149,9 @@ impl PtouchApp {
                 edit: crate::state::CanvasEditTarget::Content,
             }));
         }
+        if let Some(ref mut bridge) = app.ipc_bridge {
+            bridge.publish_status_now(&mut app.state);
+        }
         app
     }
 
@@ -1096,6 +1099,9 @@ impl PtouchApp {
         if self.state.needs_rerender {
             self.update_preview(ctx);
         }
+        if let Some(ref mut bridge) = self.ipc_bridge {
+            bridge.publish_status_now(&mut self.state);
+        }
         ctx.request_repaint();
     }
 
@@ -1447,6 +1453,9 @@ impl PtouchApp {
         self.state.history.set_selection_set(&selection);
         panels::coordinates::show(&ctx, &mut self.state);
         crate::file_workflow::update_title(&ctx, &self.state);
+        if let Some(ref mut bridge) = self.ipc_bridge {
+            bridge.publish_status_if_changed(&mut self.state);
+        }
 
         // Periodic repaint so we pick up worker responses even when idle
         ctx.request_repaint_after(std::time::Duration::from_secs(1));

@@ -127,7 +127,14 @@ pub fn launch_gui(project_path: Option<&Path>, high_res_180x360: bool) -> Result
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to launch {}: {e}", bin.display()))?;
+    // Reap the child when it exits so long-lived MCP servers never accumulate zombies.
+    let _ = std::thread::Builder::new()
+        .name("ptouch-gui-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(bin)
 }
