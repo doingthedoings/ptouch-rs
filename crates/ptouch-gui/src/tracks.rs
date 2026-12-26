@@ -339,7 +339,7 @@ mod tests {
                 name: "PT-E560BT_4402".into(),
                 address: "20:70:6A:20:00:00".into(),
             },
-            bluetooth_status: bt_status,
+            preview_status: bt_status,
             tape_width_mm: 24,
             tape_width_px: 128,
             printer_max_px: 128,

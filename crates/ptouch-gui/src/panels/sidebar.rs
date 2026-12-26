@@ -1089,6 +1089,7 @@ mod tests {
             ..Default::default()
         };
         let context = egui::Context::default();
+        click_printer(&context, &mut state, "Switch…");
         click_printer(&context, &mut state, "USB (automatic)");
         click_printer(&context, &mut state, "Wi-Fi (PT-P900W)");
         assert!(matches!(rx.try_recv(), Ok(PrinterCommand::PausePolling)));
