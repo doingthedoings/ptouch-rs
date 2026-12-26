@@ -40,6 +40,10 @@ pub enum BinarizeMode {
     Halftone,
     /// 4×4 Bayer ordered dither — crisp geometric crosshatch shading.
     Bayer,
+    /// Hybrid dual-zone mode: locks dark high-contrast regions (outlines/stripes)
+    /// to solid black and light regions to pure white, while shading midtones
+    /// with a separately chosen dithering or halftone algorithm.
+    Hybrid,
 }
 
 impl BinarizeMode {
@@ -50,6 +54,7 @@ impl BinarizeMode {
         Self::Atkinson,
         Self::Halftone,
         Self::Bayer,
+        Self::Hybrid,
     ];
 
     pub fn is_default(&self) -> bool {
@@ -64,11 +69,48 @@ impl BinarizeMode {
             Self::Atkinson => "Atkinson Dither",
             Self::Halftone => "Halftone Dots",
             Self::Bayer => "Bayer 4×4",
+            Self::Hybrid => "Hybrid (Clip + Shade)",
+        }
+    }
+}
+
+/// Secondary shading algorithm used for midtone interior regions in
+/// [`BinarizeMode::Hybrid`] mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MidtoneShadeMode {
+    Dither,
+    #[default]
+    Atkinson,
+    Halftone,
+    Bayer,
+}
+
+impl MidtoneShadeMode {
+    pub const ALL: &'static [Self] = &[
+        Self::Dither,
+        Self::Atkinson,
+        Self::Halftone,
+        Self::Bayer,
+    ];
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::Atkinson
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dither => "Floyd-Steinberg",
+            Self::Atkinson => "Atkinson Dither",
+            Self::Halftone => "Halftone Dots",
+            Self::Bayer => "Bayer 4×4",
         }
     }
 }
 
 pub const DEFAULT_HALFTONE_CELL: u8 = 4;
+pub const DEFAULT_BLACK_CLIP: u8 = 75;
+pub const DEFAULT_WHITE_CLIP: u8 = 230;
 
 pub(crate) fn default_halftone_cell() -> u8 {
     DEFAULT_HALFTONE_CELL
@@ -76,6 +118,22 @@ pub(crate) fn default_halftone_cell() -> u8 {
 
 pub(crate) fn is_default_halftone_cell(v: &u8) -> bool {
     *v == DEFAULT_HALFTONE_CELL
+}
+
+fn default_black_clip() -> u8 {
+    DEFAULT_BLACK_CLIP
+}
+
+fn is_default_black_clip(v: &u8) -> bool {
+    *v == DEFAULT_BLACK_CLIP
+}
+
+fn default_white_clip() -> u8 {
+    DEFAULT_WHITE_CLIP
+}
+
+fn is_default_white_clip(v: &u8) -> bool {
+    *v == DEFAULT_WHITE_CLIP
 }
 
 fn is_false(v: &bool) -> bool {
@@ -109,6 +167,15 @@ pub struct ImageToneOptions {
     /// and leave them completely unshaded in dithering/halftone modes.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub clean_background: bool,
+    /// Secondary dithering/halftone algorithm for midtones in `Hybrid` mode.
+    #[serde(default, skip_serializing_if = "MidtoneShadeMode::is_default")]
+    pub midtone_shade: MidtoneShadeMode,
+    /// Luma values `<= black_clip` lock to solid black ink in `Hybrid` mode.
+    #[serde(default = "default_black_clip", skip_serializing_if = "is_default_black_clip")]
+    pub black_clip: u8,
+    /// Luma values `>= white_clip` lock to pure white paper in `Hybrid` mode.
+    #[serde(default = "default_white_clip", skip_serializing_if = "is_default_white_clip")]
+    pub white_clip: u8,
 }
 
 impl Default for ImageToneOptions {
@@ -119,6 +186,9 @@ impl Default for ImageToneOptions {
             halftone_cell: DEFAULT_HALFTONE_CELL,
             invert: false,
             clean_background: true,
+            midtone_shade: MidtoneShadeMode::default(),
+            black_clip: DEFAULT_BLACK_CLIP,
+            white_clip: DEFAULT_WHITE_CLIP,
         }
     }
 }
@@ -135,6 +205,9 @@ impl ImageToneOptions {
             halftone_cell: self.halftone_cell,
             invert: self.invert,
             clean_background: self.clean_background,
+            midtone_shade: self.midtone_shade,
+            black_clip: self.black_clip,
+            white_clip: self.white_clip,
             target_height,
             auto_invert: self.is_default(),
         }
@@ -148,15 +221,20 @@ pub struct ImageLoadOptions {
     pub binarize: BinarizeMode,
     /// Optional explicit blackpoint / clip threshold (`0..=255`).
     /// In `Threshold` mode this directly sets the cutoff (overriding Otsu).
-    /// In dither / halftone modes this shifts tonal exposure (higher = darker ink,
-    /// lower = lighter ink; `128` = neutral).
+    /// In dither / halftone / hybrid modes this shifts tonal exposure (`128` = neutral).
     pub threshold: Option<u8>,
-    /// Dot cell size in pixels (`3..=10`) when `binarize == BinarizeMode::Halftone`.
+    /// Dot cell size in pixels (`3..=10`) when using `Halftone`.
     pub halftone_cell: u8,
     /// Explicit black/white inversion toggle.
     pub invert: bool,
     /// Detect white or black backgrounds and keep them unshaded.
     pub clean_background: bool,
+    /// Midtone shading mode used when `binarize == BinarizeMode::Hybrid`.
+    pub midtone_shade: MidtoneShadeMode,
+    /// Solid-black cutoff (`0..=255`) when `binarize == BinarizeMode::Hybrid`.
+    pub black_clip: u8,
+    /// Pure-white cutoff (`0..=255`) when `binarize == BinarizeMode::Hybrid`.
+    pub white_clip: u8,
     /// If set, scale the image so its height matches this value (maintaining
     /// aspect ratio). Scaling is done in grayscale before binarization.
     pub target_height: Option<u32>,
@@ -174,6 +252,9 @@ impl Default for ImageLoadOptions {
             halftone_cell: DEFAULT_HALFTONE_CELL,
             invert: false,
             clean_background: true,
+            midtone_shade: MidtoneShadeMode::default(),
+            black_clip: DEFAULT_BLACK_CLIP,
+            white_clip: DEFAULT_WHITE_CLIP,
             target_height: None,
             auto_invert: true,
         }
@@ -503,6 +584,9 @@ fn convert_to_layer(
         options.halftone_cell,
         options.invert,
         options.clean_background,
+        options.midtone_shade,
+        options.black_clip,
+        options.white_clip,
     );
     for y in 0..height {
         for x in 0..width {
@@ -567,9 +651,13 @@ fn convert_to_bitmap(img: DynamicImage, options: &ImageLoadOptions) -> LabelBitm
         options.halftone_cell,
         inverted,
         options.clean_background,
+        options.midtone_shade,
+        options.black_clip,
+        options.white_clip,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn binarize_gray(
     gray: &GrayImage,
     mode: BinarizeMode,
@@ -577,7 +665,22 @@ fn binarize_gray(
     halftone_cell: u8,
     inverted: bool,
     clean_background: bool,
+    midtone_shade: MidtoneShadeMode,
+    black_clip: u8,
+    white_clip: u8,
 ) -> LabelBitmap {
+    if mode == BinarizeMode::Hybrid {
+        return hybrid_binarize(
+            gray,
+            black_clip,
+            white_clip,
+            threshold.unwrap_or(128),
+            midtone_shade,
+            halftone_cell,
+            inverted,
+            clean_background,
+        );
+    }
     let bg_mask = if clean_background && mode != BinarizeMode::Threshold {
         Some(detect_clean_background_mask(gray))
     } else {
@@ -599,6 +702,69 @@ fn binarize_gray(
             halftone_screen(gray, threshold.unwrap_or(128), halftone_cell, inverted, mask_ref)
         }
         BinarizeMode::Bayer => bayer_dither(gray, threshold.unwrap_or(128), inverted, mask_ref),
+        BinarizeMode::Hybrid => unreachable!(),
+    }
+}
+
+/// Dual-zone Hybrid shading:
+/// - Pixels `<= black_clip` lock strictly to solid black ink (preserving crisp
+///   stripes, eyes, and dark outlines).
+/// - Pixels `>= white_clip` (and detected clean backgrounds) lock strictly to
+///   pure white paper.
+/// - Interior midtones `(black_clip..white_clip)` are smoothly normalized and
+///   shaded using the user-selected `midtone_shade` algorithm.
+#[allow(clippy::too_many_arguments)]
+fn hybrid_binarize(
+    gray: &GrayImage,
+    black_clip: u8,
+    white_clip: u8,
+    exposure: u8,
+    midtone_shade: MidtoneShadeMode,
+    halftone_cell: u8,
+    inverted: bool,
+    clean_background: bool,
+) -> LabelBitmap {
+    let (w, h) = gray.dimensions();
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let lo = black_clip.min(white_clip.saturating_sub(1));
+    let hi = white_clip.max(lo.saturating_add(1));
+    let span = f32::from(hi - lo).max(1.0);
+
+    let mut mask = if clean_background {
+        detect_clean_background_mask(gray)
+    } else {
+        vec![None; w_us * h_us]
+    };
+    let mut mid_gray = GrayImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let l = gray.get_pixel(x, y).0[0];
+            let idx = y as usize * w_us + x as usize;
+            if l <= lo {
+                mask[idx] = Some(true);
+                mid_gray.put_pixel(x, y, image::Luma([0]));
+            } else if l >= hi {
+                mask[idx] = Some(false);
+                mid_gray.put_pixel(x, y, image::Luma([255]));
+            } else {
+                // Stretch midtone band smoothly across 20..235 so fur / shading
+                // detail retains clear tonal range between the solid clips.
+                let t = (f32::from(l - lo) / span).clamp(0.0, 1.0);
+                let stretched = (20.0 + t * 215.0).round().clamp(1.0, 254.0) as u8;
+                mid_gray.put_pixel(x, y, image::Luma([stretched]));
+            }
+        }
+    }
+
+    let mask_ref = Some(mask.as_slice());
+    match midtone_shade {
+        MidtoneShadeMode::Dither => floyd_steinberg_dither(&mid_gray, exposure, inverted, mask_ref),
+        MidtoneShadeMode::Atkinson => atkinson_dither(&mid_gray, exposure, inverted, mask_ref),
+        MidtoneShadeMode::Halftone => {
+            halftone_screen(&mid_gray, exposure, halftone_cell, inverted, mask_ref)
+        }
+        MidtoneShadeMode::Bayer => bayer_dither(&mid_gray, exposure, inverted, mask_ref),
     }
 }
 
@@ -1585,12 +1751,63 @@ mod tests {
             BinarizeMode::Halftone,
             BinarizeMode::Bayer,
         ] {
-            let bmp = binarize_gray(&with_bg, mode, Some(210), 4, false, true);
+            let bmp = binarize_gray(
+                &with_bg,
+                mode,
+                Some(210),
+                4,
+                false,
+                true,
+                MidtoneShadeMode::Atkinson,
+                DEFAULT_BLACK_CLIP,
+                DEFAULT_WHITE_CLIP,
+            );
             assert!(
                 !bmp.get_pixel(0, 0) && !bmp.get_pixel(39, 39) && !bmp.get_pixel(5, 20),
                 "background pixel should remain unshaded in {mode:?}"
             );
         }
+
+        // Hybrid mode keeps dark stripes 100% solid black, white regions 100% pure white,
+        // and shades midtones with the chosen secondary shading algorithm!
+        let mut hybrid_img = GrayImage::from_pixel(60, 20, Luma([245u8]));
+        for y in 0..20 {
+            for x in 0..20 {
+                hybrid_img.put_pixel(x, y, Luma([35u8])); // dark stripe -> solid black
+            }
+            for x in 20..40 {
+                hybrid_img.put_pixel(x, y, Luma([140u8])); // midtone fur -> shaded
+            }
+            // x in 40..60 stays 245 -> pure white
+        }
+        let hbmp = hybrid_binarize(
+            &hybrid_img,
+            75,
+            230,
+            128,
+            MidtoneShadeMode::Bayer,
+            4,
+            false,
+            true,
+        );
+        let stripe_black = (0..20)
+            .flat_map(|y| (0..20).map(move |x| (x, y)))
+            .filter(|&(x, y)| hbmp.get_pixel(x, y))
+            .count();
+        let mid_black = (0..20)
+            .flat_map(|y| (20..40).map(move |x| (x, y)))
+            .filter(|&(x, y)| hbmp.get_pixel(x, y))
+            .count();
+        let white_black = (0..20)
+            .flat_map(|y| (40..60).map(move |x| (x, y)))
+            .filter(|&(x, y)| hbmp.get_pixel(x, y))
+            .count();
+        assert_eq!(stripe_black, 400, "dark stripes must be 100% solid black");
+        assert!(
+            (60..=340).contains(&mid_black),
+            "midtones must be dither-shaded (got {mid_black}/400)"
+        );
+        assert_eq!(white_black, 0, "white regions must stay 100% pure white");
     }
 
     #[test]

@@ -1817,6 +1817,9 @@ fn show_object_properties(
                                 ptouch_render::image_loader::BinarizeMode::Bayer => {
                                     "4×4 Bayer ordered dither — crisp geometric crosshatch shading"
                                 }
+                                ptouch_render::image_loader::BinarizeMode::Hybrid => {
+                                    "Dual-zone shading: keeps dark stripes/outlines solid black and light regions pure white while shading midtones with a separate dithering or halftone mode"
+                                }
                             };
                             ui.selectable_value(&mut tone.binarize, mode, mode.label())
                                 .on_hover_text(tip);
@@ -1826,14 +1829,59 @@ fn show_object_properties(
                     .on_hover_text("Choose how grayscale/color pixels convert into 1-bit thermal ink");
             });
 
-            // Adjustable Blackpoint / Clip Threshold slider (0..=255)
+            if tone.binarize == ptouch_render::image_loader::BinarizeMode::Hybrid {
+                ui.horizontal(|ui| {
+                    ui.label("Midtone shade:");
+                    egui::ComboBox::from_id_salt("image_hybrid_midtone_mode")
+                        .selected_text(tone.midtone_shade.label())
+                        .width((ui.available_width() - 8.0).max(100.0))
+                        .show_ui(ui, |ui| {
+                            for &m in ptouch_render::image_loader::MidtoneShadeMode::ALL {
+                                ui.selectable_value(&mut tone.midtone_shade, m, m.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text("Dithering or halftone shading applied only to midtone interior areas between Black clip and White clip");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Solid black ≤");
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut tone.black_clip, 0..=250)
+                                .show_value(true)
+                                .clamping(egui::SliderClamping::Always),
+                        )
+                        .on_hover_text("Pixels this dark or darker stay 100% solid black ink (stripes, eyes, outlines)")
+                        .changed()
+                        && tone.black_clip >= tone.white_clip
+                    {
+                        tone.white_clip = tone.black_clip.saturating_add(5).min(255);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Pure white ≥");
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut tone.white_clip, 5..=255)
+                                .show_value(true)
+                                .clamping(egui::SliderClamping::Always),
+                        )
+                        .on_hover_text("Pixels this bright or brighter stay 100% pure white paper (highlights & background)")
+                        .changed()
+                        && tone.white_clip <= tone.black_clip
+                    {
+                        tone.black_clip = tone.white_clip.saturating_sub(5);
+                    }
+                });
+            }
+
+            // Adjustable Blackpoint / Clip Threshold / Midtone Exposure slider (0..=255)
             ui.horizontal(|ui| {
                 let mut thresh_val = tone.threshold.unwrap_or(128);
-                let label = if tone.binarize == ptouch_render::image_loader::BinarizeMode::Threshold
-                {
-                    "Blackpoint:"
-                } else {
-                    "Exposure:"
+                let label = match tone.binarize {
+                    ptouch_render::image_loader::BinarizeMode::Threshold => "Blackpoint:",
+                    ptouch_render::image_loader::BinarizeMode::Hybrid => "Midtone exp:",
+                    _ => "Exposure:",
                 };
                 ui.label(label);
                 let slider_resp = ui
@@ -1843,7 +1891,7 @@ fn show_object_properties(
                             .clamping(egui::SliderClamping::Always),
                     )
                     .on_hover_text(
-                        "Adjust blackpoint / clip threshold (higher = darker ink, lower = lighter ink)",
+                        "Adjust blackpoint / midtone exposure (higher = darker ink, lower = lighter ink)",
                     );
                 if slider_resp.changed() {
                     tone.threshold = Some(thresh_val);
@@ -1854,14 +1902,18 @@ fn show_object_properties(
                 if tone.threshold.is_some()
                     && ui
                         .small_button("Auto")
-                        .on_hover_text("Reset blackpoint back to automatic default")
+                        .on_hover_text("Reset back to neutral default")
                         .clicked()
                 {
                     tone.threshold = None;
                 }
             });
 
-            if tone.binarize == ptouch_render::image_loader::BinarizeMode::Halftone {
+            let uses_halftone = tone.binarize == ptouch_render::image_loader::BinarizeMode::Halftone
+                || (tone.binarize == ptouch_render::image_loader::BinarizeMode::Hybrid
+                    && tone.midtone_shade
+                        == ptouch_render::image_loader::MidtoneShadeMode::Halftone);
+            if uses_halftone {
                 ui.horizontal(|ui| {
                     ui.label("Dot size:");
                     ui.add(

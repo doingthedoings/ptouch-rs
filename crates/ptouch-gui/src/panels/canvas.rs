@@ -2774,7 +2774,7 @@ fn dragged_frame(
     frame
 }
 
-fn keyboard_move(ui: &egui::Ui, state: &mut AppState, dpi: u16) {
+fn keyboard_move(ui: &egui::Ui, state: &mut AppState, _dpi: u16) {
     if crate::editor_navigation::focus(ui.ctx()) != crate::editor_navigation::EditorFocus::Canvas
         || state.pending_file_action.is_some()
         || crate::panels::repeat_tools::is_open(ui.ctx())
